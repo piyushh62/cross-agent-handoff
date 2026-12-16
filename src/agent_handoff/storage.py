@@ -1,0 +1,325 @@
+"""Durable storage for handoffs, checkpoints, approvals and the audit log.
+
+SQLite (WAL mode) by default so a single developer machine needs no services;
+any SQLAlchemy URL (e.g. PostgreSQL) works via ``AGENT_HANDOFF_DATABASE_URL``.
+
+Status changes use compare-and-set (``UPDATE ... WHERE status = :expected``)
+inside the same transaction that writes the audit event, so concurrent
+processes cannot both win the same transition.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    Column,
+    DateTime,
+    ForeignKey,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+    TypeDecorator,
+    UniqueConstraint,
+    create_engine,
+    event,
+    insert,
+    select,
+    update,
+)
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import IntegrityError
+
+from .state import HandoffStatus, assert_transition
+
+
+class UTCDateTime(TypeDecorator):
+    """Store naive UTC, always return aware UTC (SQLite drops tzinfo)."""
+
+    impl = DateTime
+    cache_ok = True
+
+    def process_bind_param(self, value: datetime | None, dialect: Any) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            raise ValueError("naive datetimes are not allowed")
+        return value.astimezone(UTC).replace(tzinfo=None)
+
+    def process_result_value(self, value: datetime | None, dialect: Any) -> datetime | None:
+        return None if value is None else value.replace(tzinfo=UTC)
+
+
+metadata = MetaData()
+
+handoffs = Table(
+    "handoffs",
+    metadata,
+    Column("id", String(64), primary_key=True),
+    Column("project_id", String(64), nullable=False, index=True),
+    Column("status", String(32), nullable=False, index=True),
+    Column("status_reason", Text),
+    Column("trigger", String(48), nullable=False),
+    Column("source_agent", JSON, nullable=False),
+    Column("destination_agent", JSON),
+    Column("objective", Text, nullable=False),
+    Column("checkpoint_revision", Integer, nullable=False, default=0),
+    Column("idempotency_key", String(128), unique=True),
+    Column("acknowledged_by", JSON),
+    Column("claimed_by", JSON),
+    Column("delivery_attempts", Integer, nullable=False, default=0),
+    Column("row_version", Integer, nullable=False, default=1),
+    Column("created_at", UTCDateTime, nullable=False),
+    Column("updated_at", UTCDateTime, nullable=False),
+    Column("expires_at", UTCDateTime),
+)
+
+checkpoints = Table(
+    "checkpoints",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("handoff_id", String(64), ForeignKey("handoffs.id"), nullable=False, index=True),
+    Column("revision", Integer, nullable=False),
+    Column("package_json", Text, nullable=False),
+    Column("package_sha256", String(64), nullable=False),
+    Column("created_at", UTCDateTime, nullable=False),
+    UniqueConstraint("handoff_id", "revision", name="uq_checkpoint_revision"),
+)
+
+approvals = Table(
+    "approvals",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("handoff_id", String(64), ForeignKey("handoffs.id"), nullable=False, index=True),
+    Column("checkpoint_revision", Integer, nullable=False),
+    Column("decision", String(16), nullable=False),  # approved | rejected
+    Column("actor", String(128), nullable=False),
+    Column("destination_agent", JSON),
+    Column("package_sha256", String(64)),
+    Column("package_json", Text),  # exact package released on approval
+    Column("note", Text),
+    Column("at", UTCDateTime, nullable=False),
+)
+
+events = Table(
+    "events",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("handoff_id", String(64), ForeignKey("handoffs.id"), nullable=False, index=True),
+    Column("at", UTCDateTime, nullable=False),
+    Column("actor", String(128), nullable=False),
+    Column("kind", String(48), nullable=False),
+    Column("from_status", String(32)),
+    Column("to_status", String(32)),
+    Column("detail", JSON, nullable=False, default=dict),
+)
+
+
+class NotFound(LookupError):
+    pass
+
+
+class DuplicateIdempotencyKey(RuntimeError):
+    pass
+
+
+class ConcurrentModification(RuntimeError):
+    """Another process changed the handoff between read and write."""
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+class Store:
+    def __init__(self, url: str):
+        self.url = url
+        kwargs: dict[str, Any] = {"future": True}
+        if url.startswith("sqlite"):
+            kwargs["connect_args"] = {"timeout": 30, "check_same_thread": False}
+        self.engine: Engine = create_engine(url, **kwargs)
+        if url.startswith("sqlite"):
+            event.listen(self.engine, "connect", _sqlite_pragmas)
+        metadata.create_all(self.engine)
+
+    def dispose(self) -> None:
+        self.engine.dispose()
+
+    @contextmanager
+    def tx(self) -> Iterator[Connection]:
+        with self.engine.begin() as conn:
+            yield conn
+
+    # ------------------------------------------------------------------ #
+    # Handoffs
+    # ------------------------------------------------------------------ #
+    def insert_handoff(self, conn: Connection, row: Mapping[str, Any]) -> None:
+        """Insert a handoff. A duplicate idempotency key raises
+        :class:`DuplicateIdempotencyKey`; the enclosing transaction is then
+        aborted and the caller should read the existing row in a new one."""
+        try:
+            conn.execute(insert(handoffs).values(**row))
+        except IntegrityError as e:
+            msg = str(e.orig).lower()
+            if row.get("idempotency_key") and ("idempotency_key" in msg or "unique" in msg):
+                raise DuplicateIdempotencyKey(row["idempotency_key"]) from e
+            raise
+
+    def get(self, conn: Connection, handoff_id: str) -> dict[str, Any]:
+        r = conn.execute(select(handoffs).where(handoffs.c.id == handoff_id)).mappings().first()
+        if r is None:
+            raise NotFound(f"handoff {handoff_id} not found")
+        return dict(r)
+
+    def find_by_prefix(self, conn: Connection, prefix: str) -> list[str]:
+        rows = conn.execute(select(handoffs.c.id).where(handoffs.c.id.startswith(prefix))).scalars().all()
+        return list(rows)
+
+    def get_by_idempotency_key(self, conn: Connection, key: str) -> dict[str, Any] | None:
+        r = conn.execute(select(handoffs).where(handoffs.c.idempotency_key == key)).mappings().first()
+        return dict(r) if r else None
+
+    def list(
+        self,
+        conn: Connection,
+        project_id: str | None = None,
+        statuses: Iterable[HandoffStatus] | None = None,
+    ) -> list[dict[str, Any]]:
+        q = select(handoffs).order_by(handoffs.c.created_at.desc())
+        if project_id:
+            q = q.where(handoffs.c.project_id == project_id)
+        if statuses is not None:
+            q = q.where(handoffs.c.status.in_([str(s) for s in statuses]))
+        return [dict(r) for r in conn.execute(q).mappings().all()]
+
+    def transition(
+        self,
+        conn: Connection,
+        handoff_id: str,
+        expected: HandoffStatus,
+        target: HandoffStatus,
+        *,
+        actor: str,
+        kind: str = "status_change",
+        detail: Mapping[str, Any] | None = None,
+        values: Mapping[str, Any] | None = None,
+        reason: str | None = None,
+    ) -> None:
+        assert_transition(expected, target)
+        now = _utcnow()
+        res = conn.execute(
+            update(handoffs)
+            .where(handoffs.c.id == handoff_id, handoffs.c.status == str(expected))
+            .values(
+                status=str(target),
+                status_reason=reason,
+                updated_at=now,
+                row_version=handoffs.c.row_version + 1,
+                **(values or {}),
+            )
+        )
+        if res.rowcount != 1:
+            current = self.get(conn, handoff_id)["status"]
+            raise ConcurrentModification(
+                f"handoff {handoff_id} is {current}, expected {expected} (changed by another process?)"
+            )
+        self.add_event(conn, handoff_id, actor, kind, expected, target, dict(detail or {}), at=now)
+
+    def update_fields(
+        self, conn: Connection, handoff_id: str, expected: HandoffStatus, values: Mapping[str, Any]
+    ) -> None:
+        res = conn.execute(
+            update(handoffs)
+            .where(handoffs.c.id == handoff_id, handoffs.c.status == str(expected))
+            .values(updated_at=_utcnow(), row_version=handoffs.c.row_version + 1, **values)
+        )
+        if res.rowcount != 1:
+            raise ConcurrentModification(f"handoff {handoff_id} is no longer {expected}")
+
+    # ------------------------------------------------------------------ #
+    # Checkpoints
+    # ------------------------------------------------------------------ #
+    def add_checkpoint(self, conn: Connection, handoff_id: str, revision: int, package_json: str) -> str:
+        digest = sha256_text(package_json)
+        conn.execute(
+            insert(checkpoints).values(
+                handoff_id=handoff_id,
+                revision=revision,
+                package_json=package_json,
+                package_sha256=digest,
+                created_at=_utcnow(),
+            )
+        )
+        return digest
+
+    def get_checkpoint(self, conn: Connection, handoff_id: str, revision: int | None = None) -> dict[str, Any]:
+        q = select(checkpoints).where(checkpoints.c.handoff_id == handoff_id)
+        q = q.where(checkpoints.c.revision == revision) if revision else q.order_by(checkpoints.c.revision.desc())
+        r = conn.execute(q).mappings().first()
+        if r is None:
+            raise NotFound(f"no checkpoint for handoff {handoff_id}")
+        return dict(r)
+
+    def list_checkpoints(self, conn: Connection, handoff_id: str) -> list[dict[str, Any]]:
+        q = (
+            select(checkpoints.c.revision, checkpoints.c.package_sha256, checkpoints.c.created_at)
+            .where(checkpoints.c.handoff_id == handoff_id)
+            .order_by(checkpoints.c.revision)
+        )
+        return [dict(r) for r in conn.execute(q).mappings().all()]
+
+    # ------------------------------------------------------------------ #
+    # Approvals & events
+    # ------------------------------------------------------------------ #
+    def add_approval(self, conn: Connection, **values: Any) -> None:
+        conn.execute(insert(approvals).values(at=_utcnow(), **values))
+
+    def list_approvals(self, conn: Connection, handoff_id: str) -> list[dict[str, Any]]:
+        q = select(approvals).where(approvals.c.handoff_id == handoff_id).order_by(approvals.c.id)
+        return [dict(r) for r in conn.execute(q).mappings().all()]
+
+    def add_event(
+        self,
+        conn: Connection,
+        handoff_id: str,
+        actor: str,
+        kind: str,
+        from_status: HandoffStatus | None = None,
+        to_status: HandoffStatus | None = None,
+        detail: dict[str, Any] | None = None,
+        at: datetime | None = None,
+    ) -> None:
+        conn.execute(
+            insert(events).values(
+                handoff_id=handoff_id,
+                at=at or _utcnow(),
+                actor=actor,
+                kind=kind,
+                from_status=str(from_status) if from_status else None,
+                to_status=str(to_status) if to_status else None,
+                detail=detail or {},
+            )
+        )
+
+    def list_events(self, conn: Connection, handoff_id: str) -> list[dict[str, Any]]:
+        q = select(events).where(events.c.handoff_id == handoff_id).order_by(events.c.id)
+        return [dict(r) for r in conn.execute(q).mappings().all()]
+
+
+def _sqlite_pragmas(dbapi_conn: Any, _record: Any) -> None:
+    cur = dbapi_conn.cursor()
+    cur.execute("PRAGMA journal_mode=WAL")
+    cur.execute("PRAGMA busy_timeout=30000")
+    cur.execute("PRAGMA foreign_keys=ON")
+    cur.close()
