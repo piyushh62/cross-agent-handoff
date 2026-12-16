@@ -214,6 +214,9 @@ def cmd_list(args: argparse.Namespace) -> int:
     svc = _service(args)
     statuses = [HandoffStatus(x.upper()) for x in args.status] if args.status else None
     rows = svc.list_handoffs(statuses, all_projects=args.all)
+    if args.json:
+        print(json.dumps([row.model_dump(mode="json") for row in rows], indent=2))
+        return 0
     if not rows:
         print("No handoffs.")
     for s in rows:
@@ -316,6 +319,9 @@ def cmd_cancel(args: argparse.Namespace) -> int:
 def cmd_inbox(args: argparse.Namespace) -> int:
     svc = _service(args)
     rows = svc.inbox(args.agent)
+    if args.json:
+        print(json.dumps([row.model_dump(mode="json") for row in rows], indent=2))
+        return 0
     if not rows:
         print(f"No handoffs waiting for {args.agent}.")
     for s in rows:
@@ -563,6 +569,7 @@ def build_parser() -> argparse.ArgumentParser:
     lp = sub.add_parser("list", help="list handoffs")
     lp.add_argument("--status", action="append")
     lp.add_argument("--all", action="store_true", help="all projects in this store")
+    lp.add_argument("--json", action="store_true", help="output a JSON array")
     lp.set_defaults(fn=cmd_list)
 
     sp = sub.add_parser("show", help="review a handoff")
@@ -591,6 +598,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ip = sub.add_parser("inbox", help="handoffs delivered to an agent")
     ip.add_argument("--agent", required=True)
+    ip.add_argument("--json", action="store_true", help="output a JSON array")
     ip.set_defaults(fn=cmd_inbox)
 
     rs = sub.add_parser("resume", help="(destination agent) load, verify and acknowledge a handoff")

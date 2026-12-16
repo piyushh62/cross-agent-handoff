@@ -95,3 +95,28 @@ def test_unknown_destination_rejected(capsys, repo, tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "is_interactive", lambda: True)
     code, _, err = run(capsys, repo, "approve", hid, "--to", "mystery-agent")
     assert code == 2 and "unknown agent" in err
+
+
+def test_list_and_inbox_json(capsys, repo, tmp_path, monkeypatch):
+    for args in [("list", "--json"), ("inbox", "--agent", "codex", "--json")]:
+        code, out, err = run(capsys, repo, *args)
+        assert code == 0, err
+        assert json.loads(out) == []
+
+    hid = _checkpoint(capsys, repo, tmp_path)
+    code, out, err = run(capsys, repo, "list", "--json")
+    assert code == 0, err
+    rows = json.loads(out)
+    assert len(rows) == 1
+    assert rows[0]["handoff_id"] == hid
+    assert rows[0]["status"] == "PENDING_APPROVAL"
+
+    monkeypatch.setattr(cli, "is_interactive", lambda: True)
+    monkeypatch.setattr(cli, "prompt", lambda _: hid[:8])
+    assert run(capsys, repo, "approve", hid[:8], "--to", "codex")[0] == 0
+    code, out, err = run(capsys, repo, "inbox", "--agent", "codex", "--json")
+    assert code == 0, err
+    rows = json.loads(out)
+    assert len(rows) == 1
+    assert rows[0]["handoff_id"] == hid
+    assert rows[0]["status"] == "DISPATCHED"
