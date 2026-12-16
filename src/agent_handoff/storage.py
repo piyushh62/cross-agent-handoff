@@ -38,7 +38,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.engine import Connection, Engine
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 
 from .state import TERMINAL, HandoffStatus, assert_transition
 
@@ -311,9 +311,13 @@ class Store(UsageStoreMixin):
                 metadata.create_all(self.engine)
                 self._migrate()
                 return
-            except OperationalError as e:
+            except (OperationalError, IntegrityError, ProgrammingError) as e:
+                # SQLite: "table ... already exists" / "database is locked".
+                # PostgreSQL: "relation ... already exists", or a duplicate
+                # key in pg_type when two CREATE TABLEs race.
                 msg = str(e).lower()
-                if attempt == 4 or not ("already exists" in msg or "duplicate column" in msg or "locked" in msg):
+                benign = ("already exists", "duplicate column", "locked", "pg_type")
+                if attempt == 4 or not any(b in msg for b in benign):
                     raise
                 time.sleep(0.05 * (attempt + 1))
 

@@ -33,7 +33,7 @@ Run `handoff serve` in another terminal while you use `npm run dev`.
 1. Open an issue first for anything bigger than a small fix, so we can agree on the approach.
 2. Create a branch from `main`.
 3. Keep changes focused, and add or update tests for any behaviour you change.
-4. Make sure `python -m pytest -q` passes. If you touched `frontend/`, make sure `npm test` and `npm run build` pass too.
+4. Make sure `python -m pytest -q` passes. If you touched `frontend/`, make sure `npm test` and `npm run build` pass too. CI (`.github/workflows/tests.yml`) runs all of this on every pull request on Linux, macOS and Windows, and once against PostgreSQL. To run the PostgreSQL job locally, set `AGENT_HANDOFF_TEST_POSTGRES_URL` (for example `postgresql+psycopg://postgres:pw@localhost:5432/postgres`) and install `.[dev,postgres]`.
 5. Open a pull request that describes what changed and why.
 
 ## Ground rules for this project

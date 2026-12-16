@@ -28,7 +28,8 @@ def pool():
 
 def race(pool, fn, *argsets):
     start_at = time.time() + 1.0
-    futures = [pool.submit(fn, *a, start_at) for a in argsets]
+    url = os.environ.get("AGENT_HANDOFF_DATABASE_URL")
+    futures = [pool.submit(_workers.with_env, url, fn, *a, start_at) for a in argsets]
     return [f.result(timeout=120) for f in futures]
 
 
@@ -139,8 +140,9 @@ def test_parallel_approve_and_reject_one_decision(pool, repo, work_in_progress, 
     hid = _pending(repo, work_in_progress, claude)
     args = [(str(repo), hid, "codex")] * (N // 2)
     start_at = time.time() + 1.0
-    futs = [pool.submit(_workers.approve, *a, start_at) for a in args]
-    futs += [pool.submit(_workers.reject, str(repo), hid, start_at) for _ in range(N // 2)]
+    url = os.environ.get("AGENT_HANDOFF_DATABASE_URL")
+    futs = [pool.submit(_workers.with_env, url, _workers.approve, *a, start_at) for a in args]
+    futs += [pool.submit(_workers.with_env, url, _workers.reject, str(repo), hid, start_at) for _ in range(N // 2)]
     results = [f.result(timeout=120) for f in futs]
     winners = [r for r in results if r.startswith("ok:")]
     assert len(winners) == 1, results

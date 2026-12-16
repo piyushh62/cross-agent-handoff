@@ -14,6 +14,18 @@ from agent_handoff.models import CheckpointInput
 from agent_handoff.service import HandoffConfig, HandoffService
 
 
+def with_env(database_url: str | None, fn, *args):
+    """Run ``fn`` with the parent test's database (pool processes are
+    started once per module, before each test picks its database)."""
+    import os
+
+    if database_url:
+        os.environ["AGENT_HANDOFF_DATABASE_URL"] = database_url
+    else:
+        os.environ.pop("AGENT_HANDOFF_DATABASE_URL", None)
+    return fn(*args)
+
+
 def _svc(repo: str) -> HandoffService:
     return HandoffService(HandoffConfig.for_project(repo), environ={})
 

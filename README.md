@@ -1,5 +1,7 @@
 # Cross-Agent Handoff
 
+[![tests](https://github.com/ydvanuragcreates/cross-agent-handoff/actions/workflows/tests.yml/badge.svg)](https://github.com/ydvanuragcreates/cross-agent-handoff/actions/workflows/tests.yml)
+
 **Move an unfinished coding task from one AI coding agent to another (for example Claude Code to Codex) without losing context, and only with the developer's approval.**
 
 When a coding agent hits a usage limit, gets interrupted, or you just want to switch tools, the work in progress is usually lost: what was done, what's left, which files changed, what was tried. This project saves that state as a validated, secret-free **handoff package**. You review it and approve it, and then the next agent picks it up and checks it against the real repository before continuing.
@@ -422,7 +424,8 @@ cd frontend && npm test    # 11 passed (timeline, formatting and usage logic)
 - **The approval checks are a safeguard, not a sandbox.** An agent running as the same OS user could in theory get around the terminal check.
 - **Redaction is pattern-based.** Unusual custom secret formats may not be recognized; sensitive files are excluded by name.
 - **Expiry and recovery run lazily.** They run whenever the tool is used, at `handoff serve` startup, and on `handoff doctor`; there is no background job.
-- **Reliability tests run on SQLite only.** PostgreSQL is supported through `AGENT_HANDOFF_DATABASE_URL` and uses the same compare-and-set logic, but it isn't exercised in this test suite.
+- **PostgreSQL is tested in CI only.** CI runs the full suite on Linux, macOS and Windows (SQLite), and on PostgreSQL 17 with a fresh database per test. Set `AGENT_HANDOFF_TEST_POSTGRES_URL` to an admin URL to do the same locally.
+- **`mcp` is pinned below 2.0.** Version 2 renamed the server API; the MCP server hasn't been migrated yet.
 
 ---
 
