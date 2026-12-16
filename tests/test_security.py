@@ -8,6 +8,9 @@ R = SecretRedactor(environ={})
 @pytest.mark.parametrize(
     "secret,kind",
     [
+        ("hf_" + "a" * 34, "huggingface_token"),
+        ("SG." + "b" * 22 + "." + "c" * 43, "sendgrid_api_key"),
+        ("SK" + "a" * 32, "twilio_api_key"),
         ("sk-ant-api03-" + "a" * 40, "anthropic_api_key"),
         ("sk-proj-" + "B" * 40, "openai_api_key"),
         ("ghp_" + "c" * 36, "github_token"),
@@ -90,3 +93,9 @@ def test_redaction_is_idempotent():
 )
 def test_sensitive_paths(path, expected):
     assert is_sensitive_path(path) is expected
+
+
+def test_new_credential_patterns_leave_short_identifiers_intact():
+    text = "hf_model_name SG.example.value SK1234"
+    assert R.redact(text).text == text
+    assert R.redact(text).total == 0
