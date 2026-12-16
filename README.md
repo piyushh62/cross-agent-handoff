@@ -424,7 +424,7 @@ cd frontend && npm test    # 11 passed (timeline, formatting and usage logic)
 - **The approval checks are a safeguard, not a sandbox.** An agent running as the same OS user could in theory get around the terminal check.
 - **Redaction is pattern-based.** Unusual custom secret formats may not be recognized; sensitive files are excluded by name.
 - **Expiry and recovery run lazily.** They run whenever the tool is used, at `handoff serve` startup, and on `handoff doctor`; there is no background job.
-- **PostgreSQL is tested in CI only.** CI runs the full suite on Linux, macOS and Windows (SQLite), and on PostgreSQL 17 with a fresh database per test. Set `AGENT_HANDOFF_TEST_POSTGRES_URL` to an admin URL to do the same locally.
+- **PostgreSQL is tested in CI only.** CI runs the full suite on Linux, macOS and Windows (SQLite), and on the PostgreSQL server that ships with the Ubuntu runner, with a fresh database per test. Set `AGENT_HANDOFF_TEST_POSTGRES_URL` to an admin URL to do the same locally.
 - **`mcp` is pinned below 2.0.** Version 2 renamed the server API; the MCP server hasn't been migrated yet.
 
 ---
