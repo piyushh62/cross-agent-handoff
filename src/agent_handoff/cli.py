@@ -16,7 +16,7 @@ import json
 import os
 import sys
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -79,6 +79,22 @@ def _fmt_summary(s: HandoffSummary) -> str:
     )
 
 
+def _format_relative_expiry(expires_at: datetime, now: datetime) -> str:
+    seconds = (expires_at - now).total_seconds()
+    minutes = int(abs(seconds) // 60)
+    days, remainder = divmod(minutes, 24 * 60)
+    hours, minutes = divmod(remainder, 60)
+    if days:
+        duration = f"{days}d {hours}h"
+    elif hours:
+        duration = f"{hours}h" + (f" {minutes}m" if minutes else "")
+    elif minutes:
+        duration = f"{minutes}m"
+    else:
+        return "in less than a minute" if seconds > 0 else "expired less than a minute ago"
+    return f"in {duration}" if seconds > 0 else f"expired {duration} ago"
+
+
 def _print_review(pkg: HandoffPackage, s: HandoffSummary) -> None:
     p = print
     p(f"Handoff     {s.handoff_id}")
@@ -88,7 +104,9 @@ def _print_review(pkg: HandoffPackage, s: HandoffSummary) -> None:
     if pkg.destination_agent:
         p(f"Destination {pkg.destination_agent.agent}")
     if s.expires_at:
-        p(f"Expires     {s.expires_at:%Y-%m-%d %H:%M} UTC")
+        expiry = s.expires_at.astimezone(timezone.utc)
+        relative = _format_relative_expiry(expiry, datetime.now(timezone.utc))
+        p(f"Expires     {expiry:%Y-%m-%d %H:%M} UTC ({relative})")
     p("")
     p(f"Objective:  {pkg.task.objective}")
     if pkg.task.summary:
