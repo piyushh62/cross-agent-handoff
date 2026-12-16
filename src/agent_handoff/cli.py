@@ -436,6 +436,10 @@ def cmd_connect(args: argparse.Namespace) -> int:
         print("2. Optional: block edits while another agent owns this project:")
         print(setup.guard_snippet)
         print("")
+    if setup.monitor_snippet:
+        print("3. Optional: usage monitoring (merge into the same file if it exists):")
+        print(setup.monitor_snippet)
+        print("")
     for n in setup.notes:
         print(f"Note: {n}")
     return 0
@@ -467,6 +471,142 @@ def cmd_guard(args: argparse.Namespace) -> int:
         return 0
     print(why, file=sys.stderr)
     return 2
+
+
+def _read_hook_payload() -> dict:
+    if sys.stdin is None or sys.stdin.isatty():
+        return {}
+    raw = sys.stdin.read()
+    if not raw.strip():
+        return {}
+    data = json.loads(raw)
+    return data if isinstance(data, dict) else {}
+
+
+def _hook_project(args: argparse.Namespace, payload: dict) -> str:
+    # An explicit --project wins; otherwise the agent's working directory.
+    if args.project != ".":
+        return args.project
+    return str(payload.get("cwd") or ".")
+
+
+def cmd_hook(args: argparse.Namespace) -> int:
+    """Usage-monitoring hook for Claude Code and Codex.
+
+    Always exits 0: a monitoring problem must never block or break the
+    developer's agent session. Errors go to stderr (and nowhere else)."""
+    from .monitoring import (
+        normalize_claude_stop_failure,
+        normalize_codex_interrupt,
+        normalize_codex_post_model_request,
+    )
+    from .usage import UsageMonitor
+
+    try:
+        payload = _read_hook_payload()
+        svc = HandoffService(HandoffConfig.for_project(_hook_project(args, payload)))
+    except Exception as e:  # noqa: BLE001
+        print(f"handoff hook: skipped ({e})", file=sys.stderr)
+        return 0
+    out: str | None = None
+    try:
+        mon = UsageMonitor(svc)
+        agent, event = args.agent, args.event
+        session = str(payload.get("session_id") or "") or None
+        if event == "UserPromptSubmit":
+            if session:
+                mon.record_prompt(agent, session, str(payload.get("prompt") or ""))
+            reminder = mon.reminder_for(agent)
+            if reminder:
+                out = json.dumps(
+                    {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": reminder}}
+                )
+        elif event == "Stop":
+            if session:
+                mon.record_agent_message(agent, session, str(payload.get("last_assistant_message") or ""))
+        elif agent == "claude-code" and event == "StopFailure":
+            # Here last_assistant_message is the API error text, not Claude's
+            # work; keep the message recorded by the last Stop hook instead.
+            mon.handle(normalize_claude_stop_failure(payload))
+        elif agent == "codex" and event == "PostModelRequest":
+            ev = normalize_codex_post_model_request(payload)
+            if ev:
+                mon.handle(ev)
+        elif agent == "codex" and event == "Interrupt":
+            mon.handle(normalize_codex_interrupt(payload))
+        else:
+            print(f"handoff hook: nothing to do for {agent} {event}", file=sys.stderr)
+    except Exception as e:  # noqa: BLE001
+        print(f"handoff hook: skipped ({e})", file=sys.stderr)
+    finally:
+        svc.close()
+    if out:
+        print(out)
+    elif args.agent == "codex" and args.event == "Stop":
+        print("{}")  # Codex expects JSON on stdout from Stop hooks
+    return 0
+
+
+def cmd_statusline(args: argparse.Namespace) -> int:
+    """Claude Code status line: records documented usage levels and prints
+    a short summary. Optionally wraps the developer's existing command."""
+    from .monitoring import parse_claude_rate_limits
+    from .usage import UsageMonitor
+
+    raw = ""
+    try:
+        raw = sys.stdin.read() if sys.stdin is not None and not sys.stdin.isatty() else ""
+    except Exception:  # noqa: BLE001
+        pass
+    wrapped = ""
+    if args.wrap:
+        try:
+            r = subprocess.run(args.wrap, shell=True, input=raw, capture_output=True, text=True, timeout=10)
+            wrapped = r.stdout.rstrip("\n")
+        except Exception:  # noqa: BLE001
+            wrapped = ""
+    ours = ""
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+        svc = HandoffService(HandoffConfig.for_project(_hook_project(args, payload)))
+        try:
+            mon = UsageMonitor(svc)
+            levels = parse_claude_rate_limits(payload, args.agent)
+            mon.record_levels(levels)
+            ours = mon.status_line(args.agent, levels)
+        finally:
+            svc.close()
+    except Exception as e:  # noqa: BLE001
+        print(f"handoff statusline: {e}", file=sys.stderr)
+    print(" | ".join(x for x in (wrapped, ours) if x))
+    return 0
+
+
+def cmd_usage(args: argparse.Namespace) -> int:
+    from .usage import UsageMonitor
+
+    svc = _service(args)
+    try:
+        data = UsageMonitor(svc).summary(args.limit)
+    finally:
+        svc.close()
+    if args.json:
+        print(json.dumps(data, indent=2, default=str))
+        return 0
+    print("Usage levels (as last reported by the agent):")
+    if not data["levels"]:
+        print("  none reported. Claude Code reports them through the status line; see `handoff connect claude-code`.")
+    for lv in data["levels"]:
+        resets = f", resets {lv['resets_at']:%Y-%m-%d %H:%M} UTC" if lv["resets_at"] else ""
+        print(f"  {lv['agent']:<12} {lv['window']:<12} {lv['used_percentage']:5.1f}%{resets}")
+    print("\nRecent usage events:")
+    if not data["events"]:
+        print("  none")
+    for e in data["events"]:
+        hid = f" -> handoff {e['handoff_id'][:8]}" if e["handoff_id"] else ""
+        print(f"  {e['at']:%Y-%m-%d %H:%M} {e['agent']:<12} {e['signal']:<20} [{e['reliability']}] {e['action']}{hid}")
+        print(f"      {e['summary']}")
+    return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -641,6 +781,21 @@ def build_parser() -> argparse.ArgumentParser:
     gd = sub.add_parser("guard", help="edit-guard hook: exits 2 if another agent owns the project")
     gd.add_argument("--agent", required=True)
     gd.set_defaults(fn=cmd_guard)
+
+    hk = sub.add_parser("hook", help="usage-monitoring hook (run by Claude Code / Codex; always exits 0)")
+    hk.add_argument("agent", choices=["claude-code", "codex"])
+    hk.add_argument("event", help="hook event name, e.g. StopFailure, UserPromptSubmit, Stop")
+    hk.set_defaults(fn=cmd_hook)
+
+    sl = sub.add_parser("statusline", help="Claude Code status line: records usage levels, prints a summary")
+    sl.add_argument("--agent", default="claude-code")
+    sl.add_argument("--wrap", help="your existing status line command; its output is shown first")
+    sl.set_defaults(fn=cmd_statusline)
+
+    us = sub.add_parser("usage", help="usage levels and usage-limit events for this project")
+    us.add_argument("--limit", type=int, default=20)
+    us.add_argument("--json", action="store_true")
+    us.set_defaults(fn=cmd_usage)
 
     st = sub.add_parser("status", help="which agent currently owns this project")
     st.set_defaults(fn=cmd_status)

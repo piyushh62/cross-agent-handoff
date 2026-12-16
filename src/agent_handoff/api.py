@@ -157,6 +157,12 @@ def create_app(
     def project_status() -> dict[str, Any]:
         return svc.project_status()
 
+    @app.get("/api/usage")
+    def usage(limit: int = 50) -> dict[str, Any]:
+        from .usage import UsageMonitor
+
+        return UsageMonitor(svc).summary(max(1, min(limit, 200)))
+
     @app.get("/api/handoffs", response_model=list[HandoffSummary])
     def list_handoffs(status: Annotated[list[HandoffStatus] | None, Query()] = None):
         return svc.list_handoffs(status)

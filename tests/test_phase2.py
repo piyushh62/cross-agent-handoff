@@ -49,7 +49,7 @@ def test_detect_when_not_installed(monkeypatch):
     monkeypatch.setattr(adapters_mod.shutil, "which", lambda _: None)
     st = CodexAdapter().detect()
     assert not st.installed and st.version is None
-    assert set(st.capabilities) == {Capability.MAILBOX, Capability.MCP}
+    assert set(st.capabilities) == {Capability.MAILBOX, Capability.MCP, Capability.EDIT_GUARD, Capability.ERROR_EVENTS}
     assert any("not found on PATH" in n for n in st.notes)
 
 
@@ -80,7 +80,8 @@ def test_setup_instructions():
     cx = CodexAdapter().setup(argv)
     assert cx.mcp_command[:5] == ["codex", "mcp", "add", "agent-handoff", "--"]
     assert "[mcp_servers.agent-handoff]" in cx.mcp_config_snippet
-    assert cx.guard_snippet is None
+    assert "PreToolUse" in cx.guard_snippet and "apply_patch" in cx.guard_snippet
+    assert "guard --agent codex" in cx.guard_snippet
 
     cl = ClaudeCodeAdapter().setup(["handoff", "--project", "/p", "mcp", "--agent", "claude-code"])
     assert cl.mcp_command[:6] == ["claude", "mcp", "add", "--scope", "project", "agent-handoff"]

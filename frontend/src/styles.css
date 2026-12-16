@@ -977,3 +977,56 @@ details summary {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Usage & limits ---------------------------------------------------------- */
+.usage-levels {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 14px 20px;
+  margin-bottom: 12px;
+}
+.usage-level-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.usage-pct {
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.meter {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  margin-bottom: 4px;
+}
+.meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+}
+.bg-success { background: var(--success-fg); }
+.bg-attention { background: var(--attention-fg); }
+.bg-danger { background: var(--danger-fg); }
+.fg-success { color: var(--success-fg); }
+.fg-attention { color: var(--attention-fg); }
+.fg-danger { color: var(--danger-fg); }
+.usage-events {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 12px;
+}
+.usage-events li {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.chips.tight {
+  margin: 0 0 4px;
+  align-items: center;
+}

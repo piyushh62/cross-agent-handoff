@@ -1,5 +1,16 @@
-import { api, type AgentStatus, type HandoffSummary, type ProjectStatus } from "../api";
-import { agentActivity, BUCKETS, countByBucket, shortId, timeAgo } from "../format";
+import { api, type AgentStatus, type HandoffSummary, type ProjectStatus, type UsageSummary } from "../api";
+import {
+  actionLabel,
+  agentActivity,
+  BUCKETS,
+  countByBucket,
+  RELIABILITY_LABEL,
+  shortId,
+  SIGNAL_INFO,
+  timeAgo,
+  usageTone,
+  windowLabel,
+} from "../format";
 import { navigate, usePoll } from "../hooks";
 import { Card, Chip, Empty, ErrorNote, StatusBadge } from "../components/ui";
 
@@ -9,12 +20,16 @@ const CAP_LABEL: Record<string, string> = {
   headless_launch: "Headless launch",
   edit_guard: "Edit guard",
   session_detection: "Session detection",
+  limit_events: "Limit events",
+  usage_levels: "Usage levels",
+  error_events: "Error events",
 };
 
 export function Dashboard() {
   const agents = usePoll(() => api.agents(), [], 30000);
   const handoffs = usePoll(() => api.handoffs(), []);
   const project = usePoll(() => api.projectStatus(), []);
+  const usage = usePoll(() => api.usage(), []);
   const rows = handoffs.data ?? [];
   const counts = countByBucket(rows);
   const needsReview = rows.filter((r) => r.status === "PENDING_APPROVAL");
@@ -54,6 +69,8 @@ export function Dashboard() {
           <AgentCard key={a.agent} agent={a} rows={rows} />
         ))}
       </div>
+
+      <UsagePanel usage={usage.data} />
 
       {failedRecent.length > 0 && (
         <Card title="Recently failed">
@@ -151,5 +168,83 @@ export function HandoffList({ rows }: { rows: HandoffSummary[] }) {
         </li>
       ))}
     </ul>
+  );
+}
+
+function UsagePanel({ usage }: { usage: UsageSummary | null }) {
+  if (!usage) return null;
+  const { levels, events, policy } = usage;
+  return (
+    <>
+      <h2 className="section-title">Usage &amp; limits</h2>
+      <Card>
+        {levels.length === 0 ? (
+          <p className="muted">
+            No usage levels reported yet. Claude Code reports them through its status line (Pro/Max plans); run{" "}
+            <code>handoff connect claude-code</code> to set it up. Codex does not report usage levels.
+          </p>
+        ) : (
+          <div className="usage-levels">
+            {levels.map((lv) => {
+              const tone = usageTone(lv.used_percentage, policy.warn_at_percent);
+              const pct = Math.min(100, Math.max(0, lv.used_percentage));
+              return (
+                <div key={`${lv.agent}-${lv.window}`} className="usage-level">
+                  <div className="usage-level-head">
+                    <span>
+                      <strong>{lv.agent}</strong> <span className="muted">{windowLabel(lv.window)}</span>
+                    </span>
+                    <span className={`usage-pct fg-${tone}`}>{lv.used_percentage.toFixed(0)}%</span>
+                  </div>
+                  <div
+                    className="meter"
+                    role="meter"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={Math.round(pct)}
+                    aria-label={`${lv.agent} ${windowLabel(lv.window)} usage`}
+                  >
+                    <span className={`meter-fill bg-${tone}`} style={{ width: `${pct}%` }} />
+                  </div>
+                  <div className="muted small">
+                    {lv.resets_at ? `resets ${new Date(lv.resets_at).toLocaleString()}` : "reset time not reported"} · updated{" "}
+                    {timeAgo(lv.updated_at)}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        <p className="muted small">
+          Warning at {policy.warn_at_percent}%.{" "}
+          {policy.auto_checkpoint_on_limit
+            ? "When a provider reports a limit, a checkpoint is prepared for your review. Nothing is handed off without you."
+            : "Automatic checkpoints are off; limit events are only recorded."}
+        </p>
+      </Card>
+
+      {events.length > 0 && (
+        <Card title="Recent usage events">
+          <ul className="usage-events">
+            {events.map((e) => {
+              const info = SIGNAL_INFO[e.signal] ?? { label: e.signal, tone: "neutral" };
+              return (
+                <li key={e.id}>
+                  <div className="chips tight">
+                    <Chip tone={info.tone}>{info.label}</Chip>
+                    <Chip>{RELIABILITY_LABEL[e.reliability] ?? e.reliability}</Chip>
+                    <span className="muted small">
+                      {e.agent} · {timeAgo(e.at)} · {actionLabel(e.action)}
+                    </span>
+                    {e.handoff_id && <a href={`#/handoffs/${e.handoff_id}`}>handoff {shortId(e.handoff_id)}</a>}
+                  </div>
+                  <div className="small">{e.summary}</div>
+                </li>
+              );
+            })}
+          </ul>
+        </Card>
+      )}
+    </>
   );
 }

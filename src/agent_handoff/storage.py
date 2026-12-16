@@ -20,6 +20,7 @@ from sqlalchemy import (
     JSON,
     Column,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     MetaData,
@@ -141,6 +142,53 @@ project_locks = Table(
 )
 
 
+# --- Phase 3: usage monitoring ------------------------------------------------
+usage_events = Table(
+    "usage_events",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("project_id", String(64), nullable=False, index=True),
+    Column("at", UTCDateTime, nullable=False),
+    Column("agent", String(64), nullable=False),
+    Column("session_id", String(128)),
+    Column("signal", String(32), nullable=False),
+    Column("reliability", String(32), nullable=False),
+    Column("source", String(64), nullable=False),
+    Column("summary", Text, nullable=False),
+    Column("detail", JSON, nullable=False, default=dict),
+    Column("handoff_id", String(64)),
+    Column("action", String(64)),  # what the system did about it
+    Column("dedupe_key", String(255), unique=True),
+)
+
+# Latest documented usage level per agent and window (e.g. Claude's 5-hour window).
+usage_levels = Table(
+    "usage_levels",
+    metadata,
+    Column("project_id", String(64), primary_key=True),
+    Column("agent", String(64), primary_key=True),
+    Column("window", String(32), primary_key=True),
+    Column("used_percentage", Float, nullable=False),
+    Column("resets_at", UTCDateTime),
+    Column("session_id", String(128)),
+    Column("updated_at", UTCDateTime, nullable=False),
+)
+
+# What an automatic checkpoint can rely on when the agent itself can no
+# longer write one: the session's prompts and the agent's last message.
+session_context = Table(
+    "session_context",
+    metadata,
+    Column("project_id", String(64), primary_key=True),
+    Column("agent", String(64), primary_key=True),
+    Column("session_id", String(128), primary_key=True),
+    Column("first_prompt", Text),
+    Column("last_prompt", Text),
+    Column("last_agent_message", Text),
+    Column("updated_at", UTCDateTime, nullable=False),
+)
+
+
 class NotFound(LookupError):
     pass
 
@@ -174,7 +222,75 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-class Store:
+class UsageStoreMixin:
+    """Usage-monitoring persistence (kept separate for readability)."""
+
+    engine: Engine
+
+    def add_usage_event(self, conn: Connection, **row: Any) -> int | None:
+        """Insert; returns None if an event with the same dedupe_key exists."""
+        key = row.get("dedupe_key")
+        if key and conn.execute(select(usage_events.c.id).where(usage_events.c.dedupe_key == key)).first():
+            return None
+        res = conn.execute(insert(usage_events).values(at=row.pop("at", None) or _utcnow(), **row))
+        return int(res.inserted_primary_key[0])
+
+    def set_usage_event_outcome(self, conn: Connection, event_id: int, action: str, handoff_id: str | None) -> None:
+        conn.execute(update(usage_events).where(usage_events.c.id == event_id).values(action=action, handoff_id=handoff_id))
+
+    def has_usage_event(self, conn: Connection, dedupe_key: str) -> bool:
+        return conn.execute(select(usage_events.c.id).where(usage_events.c.dedupe_key == dedupe_key)).first() is not None
+
+    def list_usage_events(self, conn: Connection, project_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        q = (
+            select(usage_events)
+            .where(usage_events.c.project_id == project_id)
+            .order_by(usage_events.c.id.desc())
+            .limit(limit)
+        )
+        return [dict(r) for r in conn.execute(q).mappings().all()]
+
+    def upsert_usage_level(self, conn: Connection, project_id: str, **lv: Any) -> None:
+        key = (usage_levels.c.project_id == project_id) & (usage_levels.c.agent == lv["agent"]) & (
+            usage_levels.c.window == lv["window"]
+        )
+        values = dict(
+            used_percentage=lv["used_percentage"], resets_at=lv.get("resets_at"), session_id=lv.get("session_id"), updated_at=_utcnow()
+        )
+        if conn.execute(update(usage_levels).where(key).values(**values)).rowcount == 0:
+            conn.execute(insert(usage_levels).values(project_id=project_id, agent=lv["agent"], window=lv["window"], **values))
+
+    def list_usage_levels(self, conn: Connection, project_id: str) -> list[dict[str, Any]]:
+        q = select(usage_levels).where(usage_levels.c.project_id == project_id).order_by(usage_levels.c.agent, usage_levels.c.window)
+        return [dict(r) for r in conn.execute(q).mappings().all()]
+
+    def update_session_context(self, conn: Connection, project_id: str, agent: str, session_id: str, **fields: Any) -> None:
+        key = (
+            (session_context.c.project_id == project_id)
+            & (session_context.c.agent == agent)
+            & (session_context.c.session_id == session_id)
+        )
+        existing = conn.execute(select(session_context).where(key)).mappings().first()
+        if existing is None:
+            if "last_prompt" in fields and "first_prompt" not in fields:
+                fields["first_prompt"] = fields["last_prompt"]
+            conn.execute(
+                insert(session_context).values(project_id=project_id, agent=agent, session_id=session_id, updated_at=_utcnow(), **fields)
+            )
+        else:
+            if "last_prompt" in fields and not existing["first_prompt"]:
+                fields["first_prompt"] = fields["last_prompt"]
+            conn.execute(update(session_context).where(key).values(updated_at=_utcnow(), **fields))
+
+    def get_session_context(self, conn: Connection, project_id: str, agent: str, session_id: str | None) -> dict[str, Any] | None:
+        q = select(session_context).where(session_context.c.project_id == project_id, session_context.c.agent == agent)
+        if session_id:
+            q = q.where(session_context.c.session_id == session_id)
+        r = conn.execute(q.order_by(session_context.c.updated_at.desc())).mappings().first()
+        return dict(r) if r else None
+
+
+class Store(UsageStoreMixin):
     def __init__(self, url: str):
         self.url = url
         kwargs: dict[str, Any] = {"future": True}

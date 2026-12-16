@@ -239,6 +239,7 @@ class HandoffService:
         idempotency_key: str | None = None,
         test_command: str | None = None,
         ttl: timedelta | None = None,
+        extra_findings: list[Finding] | None = None,
     ) -> HandoffSummary:
         """Checkpoint the workspace and queue a handoff for developer approval.
 
@@ -286,7 +287,7 @@ class HandoffService:
             return _summary(existing)
 
         try:
-            pkg = self._build_package(hid, 1, data, source_agent, trigger, test_command, now, expires)
+            pkg = self._build_package(hid, 1, data, source_agent, trigger, test_command, now, expires, extra_findings)
             pkg_json = self._serialize_checked(pkg)
         except Exception as e:
             with self.store.tx() as c:
@@ -310,10 +311,18 @@ class HandoffService:
             return _summary(self.store.get(c, hid))
 
     def recheckpoint(
-        self, handoff_id: str, data: CheckpointInput, *, actor: str, test_command: str | None = None
+        self,
+        handoff_id: str,
+        data: CheckpointInput,
+        *,
+        actor: str,
+        test_command: str | None = None,
+        trigger: HandoffTrigger | None = None,
+        extra_findings: list[Finding] | None = None,
     ) -> HandoffSummary:
         """Capture a fresh checkpoint revision. Any earlier review is void:
-        the handoff returns to PENDING_APPROVAL."""
+        the handoff returns to PENDING_APPROVAL. ``trigger`` replaces the
+        recorded reason (e.g. a manual checkpoint that then hit a usage limit)."""
         with self.store.tx() as c:
             row = self.store.get(c, handoff_id)
         status = S(row["status"])
@@ -323,14 +332,16 @@ class HandoffService:
         source = AgentRef.model_validate(row["source_agent"])
         now = self.now()
         expires = now + self.config.default_ttl
-        pkg = self._build_package(handoff_id, rev, data, source, HandoffTrigger(row["trigger"]), test_command, now, expires)
+        new_trigger = trigger or HandoffTrigger(row["trigger"])
+        pkg = self._build_package(handoff_id, rev, data, source, new_trigger, test_command, now, expires, extra_findings)
         pkg_json = self._serialize_checked(pkg)
         with self.store.tx() as c:
             digest = self.store.add_checkpoint(c, handoff_id, rev, pkg_json)
             if status == S.PENDING_APPROVAL:
                 self.store.transition(
                     c, handoff_id, S.PENDING_APPROVAL, S.CHECKPOINTED, actor=actor,
-                    detail={"revision": rev, "package_sha256": digest}, values={"checkpoint_revision": rev},
+                    detail={"revision": rev, "package_sha256": digest, "trigger": str(new_trigger)},
+                    values={"checkpoint_revision": rev, "trigger": str(new_trigger)},
                 )
                 self.store.transition(
                     c, handoff_id, S.CHECKPOINTED, S.PENDING_APPROVAL, actor="system",
@@ -339,8 +350,13 @@ class HandoffService:
             else:
                 self.store.transition(
                     c, handoff_id, S.FAILED, S.PENDING_APPROVAL, actor=actor,
-                    detail={"revision": rev, "package_sha256": digest},
-                    values={"checkpoint_revision": rev, "expires_at": expires, "destination_agent": None},
+                    detail={"revision": rev, "package_sha256": digest, "trigger": str(new_trigger)},
+                    values={
+                        "checkpoint_revision": rev,
+                        "expires_at": expires,
+                        "destination_agent": None,
+                        "trigger": str(new_trigger),
+                    },
                 )
             return _summary(self.store.get(c, handoff_id))
 
@@ -354,12 +370,14 @@ class HandoffService:
         test_command: str | None,
         created_at: datetime,
         expires_at: datetime,
+        extra_findings: list[Finding] | None = None,
     ) -> HandoffPackage:
         # Run tests first: anything the test run writes (caches, reports) is then
         # part of the snapshot rather than showing up as drift straight away.
         executed = self._run_tests(test_command) if test_command else None
         snapshot = self.inspector.snapshot()
         changes, findings = validate_claims(data, snapshot, str(self.inspector.root))
+        findings = [*(extra_findings or []), *findings]
         snapshot = snapshot.model_copy(update={"changes": changes})
 
         # Diff -> redacted file referenced by hash.

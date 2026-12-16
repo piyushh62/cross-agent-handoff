@@ -179,6 +179,37 @@ export interface ProjectStatus {
   acquired_at?: string;
 }
 
+export interface UsageLevel {
+  project_id: string;
+  agent: string;
+  window: string;
+  used_percentage: number;
+  resets_at: string | null;
+  session_id: string | null;
+  updated_at: string;
+}
+
+export type UsageSignal = "limit_reached" | "possible_exhaustion" | "session_interrupted" | "request_failed";
+
+export interface UsageEvent {
+  id: number;
+  at: string;
+  agent: string;
+  session_id: string | null;
+  signal: UsageSignal;
+  reliability: "provider_reported" | "threshold" | "heuristic";
+  source: string;
+  summary: string;
+  handoff_id: string | null;
+  action: string | null;
+}
+
+export interface UsageSummary {
+  levels: UsageLevel[];
+  events: UsageEvent[];
+  policy: { warn_at_percent: number; auto_checkpoint_on_limit: boolean; nudge_agent: boolean };
+}
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -240,6 +271,7 @@ export const api = {
   agents: (refresh = false) => request<AgentStatus[]>(`/api/agents${refresh ? "?refresh=true" : ""}`),
   agentSetup: (agent: string) => request<AgentSetup>(`/api/agents/${encodeURIComponent(agent)}/setup`),
   projectStatus: () => request<ProjectStatus>("/api/project/status"),
+  usage: () => request<UsageSummary>("/api/usage?limit=8"),
   checkToken: (token: string) => request<{ ok: boolean }>("/api/auth/check", {}, true, token),
 
   handoffs: () => request<HandoffSummary[]>("/api/handoffs"),

@@ -67,3 +67,45 @@ export function agentActivity(agent: string, rows: HandoffSummary[]) {
     handoffCount: involved.length,
   };
 }
+
+// --------------------------------------------------------------------------
+// Usage monitoring
+// --------------------------------------------------------------------------
+
+export function windowLabel(window: string): string {
+  return ({ five_hour: "5-hour", seven_day: "7-day", spend_limit: "Spend" } as Record<string, string>)[window] ?? window;
+}
+
+/** Tone for a usage bar: attention at the warning threshold, danger at 100%. */
+export function usageTone(pct: number, warnAt: number): "success" | "attention" | "danger" {
+  if (pct >= 100) return "danger";
+  if (pct >= warnAt) return "attention";
+  return "success";
+}
+
+export const SIGNAL_INFO: Record<string, { label: string; tone: string }> = {
+  limit_reached: { label: "Limit reached", tone: "danger" },
+  possible_exhaustion: { label: "Possibly near limit", tone: "attention" },
+  session_interrupted: { label: "Session interrupted", tone: "neutral" },
+  request_failed: { label: "Request failed", tone: "neutral" },
+};
+
+export const RELIABILITY_LABEL: Record<string, string> = {
+  provider_reported: "reported by provider",
+  threshold: "usage threshold",
+  heuristic: "guess from error text",
+};
+
+export const ACTION_LABEL: Record<string, string> = {
+  auto_checkpoint: "checkpoint prepared",
+  refreshed_checkpoint: "checkpoint refreshed",
+  agent_reminded: "agent reminded",
+  notified: "recorded",
+  recorded: "recorded",
+};
+
+export function actionLabel(action: string | null): string {
+  if (!action) return "recorded";
+  if (action.startsWith("checkpoint_failed")) return "checkpoint failed";
+  return ACTION_LABEL[action] ?? action;
+}

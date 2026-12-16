@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AuditEvent, HandoffStatus, HandoffSummary } from "./api";
-import { agentActivity, bucketOf, countByBucket, timeAgo } from "./format";
+import { actionLabel, agentActivity, bucketOf, countByBucket, timeAgo, usageTone, windowLabel } from "./format";
 import { buildTimeline } from "./timeline";
 
 let nextId = 1;
@@ -122,5 +122,21 @@ describe("format helpers", () => {
     expect(a.session).toBe("cx1");
     expect(a.lastActivity).toBe("2026-12-16T13:00:00Z");
     expect(agentActivity("claude-code", rows).active).toBeUndefined();
+  });
+});
+
+describe("usage helpers", () => {
+  it("colours usage by the warning threshold", () => {
+    expect(usageTone(40, 85)).toBe("success");
+    expect(usageTone(85, 85)).toBe("attention");
+    expect(usageTone(104, 85)).toBe("danger");
+  });
+
+  it("labels windows and actions", () => {
+    expect(windowLabel("five_hour")).toBe("5-hour");
+    expect(windowLabel("custom")).toBe("custom");
+    expect(actionLabel("auto_checkpoint")).toBe("checkpoint prepared");
+    expect(actionLabel("checkpoint_failed: boom")).toBe("checkpoint failed");
+    expect(actionLabel(null)).toBe("recorded");
   });
 });
