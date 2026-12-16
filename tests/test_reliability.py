@@ -114,7 +114,11 @@ def test_parallel_dispatch_delivers_once(pool, repo, work_in_progress, claude):
     finally:
         svc.close()
     results = race(pool, _workers.dispatch, *[(str(repo), hid) for _ in range(N)])
-    assert all(r == f"ok:{hid}" for r in results), results
+    # Callers that overlap the winner get its result; one that arrives after the
+    # status moved gets the same refusal as a sequential re-dispatch.
+    late = "err:NotApproved:handoff is DISPATCHED"
+    assert any(r == f"ok:{hid}" for r in results), results
+    assert all(r == f"ok:{hid}" or r.startswith(late) for r in results), results
     svc = fresh(repo)
     try:
         s = svc.get_summary(hid)

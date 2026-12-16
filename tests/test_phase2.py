@@ -9,6 +9,7 @@ import subprocess
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import text
 
 from agent_handoff import adapters as adapters_mod
 from agent_handoff import cli
@@ -149,7 +150,7 @@ def test_stale_lock_is_reclaimed(svc, claude, work_in_progress):
     _approve(svc, a)
     # Simulate a crash that finished `a` without releasing its lock.
     with svc.store.engine.begin() as c:
-        c.exec_driver_sql("UPDATE handoffs SET status='COMPLETED' WHERE id=?", (a,))
+        c.execute(text("UPDATE handoffs SET status='COMPLETED' WHERE id=:id"), {"id": a})
     _approve(svc, b, "claude-code")
     assert svc.project_status()["handoff_id"] == b
 
