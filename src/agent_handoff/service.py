@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .adapters import get_adapter
 from .agents import resolve_agent
 from .briefing import render_briefing
 from .mailbox import Mailbox, MailboxError
@@ -43,13 +44,14 @@ from .models import (
 )
 from .security import SecretRedactor
 from .state import EXPIRABLE, RELEASED, TERMINAL, HandoffStatus
-from .storage import ConcurrentModification, DuplicateIdempotencyKey, NotFound, Store, sha256_text
+from .storage import ConcurrentModification, DuplicateIdempotencyKey, NotFound, ProjectBusy, Store, sha256_text  # noqa: F401
 from .verify import compare_workspace, validate_claims
 from .workspace import WorkspaceInspector
 
 S = HandoffStatus
 HOME_DIRNAME = ".agent-handoff"
 DEFAULT_TTL = timedelta(hours=72)
+DEFAULT_ACK_TIMEOUT = timedelta(hours=24)
 TEST_TIMEOUT_S = 900
 
 
@@ -105,6 +107,7 @@ class HandoffConfig:
     home: Path
     database_url: str
     default_ttl: timedelta = DEFAULT_TTL
+    ack_timeout: timedelta = DEFAULT_ACK_TIMEOUT
 
     @classmethod
     def for_project(cls, path: Path | str = ".", database_url: str | None = None) -> HandoffConfig:
@@ -597,7 +600,10 @@ class HandoffService:
             self.store.transition(
                 c, handoff_id, S.APPROVED, S.DISPATCHED, actor=actor, kind="dispatched",
                 detail={"channel": "mailbox", "path": str(path), "agent": dest.agent},
-                values={"delivery_attempts": row["delivery_attempts"] + 1},
+                values={
+                    "delivery_attempts": row["delivery_attempts"] + 1,
+                    "ack_deadline": self.now() + self.config.ack_timeout,
+                },
             )
         return path
 
@@ -720,12 +726,105 @@ class HandoffService:
             return _summary(self.store.get(c, handoff_id))
 
     def fail(self, handoff_id: str, *, actor: str, reason: str) -> HandoffSummary:
+        """Mark a handoff failed (e.g. the destination session died). Releases
+        the project lock and withdraws any undelivered package."""
         with self.store.tx() as c:
             row = self.store.get(c, handoff_id)
             self.store.transition(
                 c, handoff_id, S(row["status"]), S.FAILED, actor=actor, kind="failed", reason=reason, detail={"reason": reason}
             )
-            return _summary(self.store.get(c, handoff_id))
+        self._withdraw(row)
+        return self.get_summary(handoff_id)
+
+    def reopen(self, handoff_id: str, *, actor: str) -> HandoffSummary:
+        """Send a FAILED handoff back for a fresh developer approval, e.g. to
+        retry with the same agent or pick a different one. The checkpoint is
+        kept; the previous destination, acknowledgment and claim are cleared."""
+        with self.store.tx() as c:
+            row = self.store.get(c, handoff_id)
+            if row["status"] != S.FAILED:
+                raise InvalidState(f"only FAILED handoffs can be reopened (this one is {row['status']})")
+            if row["checkpoint_revision"] < 1:
+                raise InvalidState("handoff has no checkpoint; create a new handoff instead")
+            self.store.transition(
+                c, handoff_id, S.FAILED, S.PENDING_APPROVAL, actor=actor, kind="reopened",
+                detail={"previous_destination": (row["destination_agent"] or {}).get("agent")},
+                values={
+                    "destination_agent": None,
+                    "acknowledged_by": None,
+                    "claimed_by": None,
+                    "ack_deadline": None,
+                    "expires_at": self.now() + self.config.default_ttl,
+                },
+            )
+        self._withdraw(row)
+        return self.get_summary(handoff_id)
+
+    def _withdraw(self, row: dict[str, Any]) -> None:
+        dest = row.get("destination_agent")
+        if dest:
+            self.mailbox.withdraw(dest["agent"], row["id"])
+
+    def project_status(self) -> dict[str, Any]:
+        """Which handoff (if any) currently owns this project."""
+        with self.store.tx() as c:
+            lock = self.store.get_lock(c, self.project_id)
+            if not lock:
+                return {"locked": False}
+            row = self.store.get(c, lock["handoff_id"])
+        return {
+            "locked": True,
+            "handoff_id": lock["handoff_id"],
+            "agent": lock["agent"],
+            "status": row["status"],
+            "session_id": (row["acknowledged_by"] or {}).get("session_id"),
+            "acquired_at": lock["acquired_at"].isoformat(),
+        }
+
+    def edit_allowed(self, agent: str, session_id: str | None = None) -> tuple[bool, str | None]:
+        """Whether ``agent`` may modify the project right now. Used by agent
+        edit guards (e.g. a Claude Code PreToolUse hook)."""
+        st = self.project_status()
+        if not st["locked"] or st["agent"] == agent and (
+            session_id is None or st["session_id"] in (None, session_id)
+        ):
+            return True, None
+        return False, (
+            f"This project has been handed off to {st['agent']} (handoff {st['handoff_id'][:12]}, {st['status']}). "
+            "Do not modify files. Tell the developer, who can cancel or fail that handoff with the `handoff` CLI."
+        )
+
+    def launch_command(self, handoff_id: str, extra_args: list[str] | None = None) -> list[str]:
+        """Official headless command that starts the destination agent on a
+        DISPATCHED handoff. Building it has no side effects."""
+        summary = self.get_summary(handoff_id)
+        if summary.status != S.DISPATCHED:
+            raise InvalidState(f"handoff is {summary.status}; only DISPATCHED handoffs can be launched")
+        assert summary.destination_agent is not None
+        adapter = get_adapter(summary.destination_agent.agent)
+        cmd = adapter.headless_command(handoff_id) if adapter else None
+        if not cmd:
+            raise HandoffError(f"{summary.destination_agent.agent} has no headless mode; ask it to read its mailbox")
+        return [*cmd, *(extra_args or [])]
+
+    def launch(self, handoff_id: str, *, actor: str, extra_args: list[str] | None = None, runner=subprocess.run) -> int:
+        """Run the destination agent's headless command in the project, in
+        the foreground, so the developer sees everything it does."""
+        cmd = self.launch_command(handoff_id, extra_args)
+        adapter = get_adapter(self.get_summary(handoff_id).destination_agent.agent)  # type: ignore[union-attr]
+        if adapter is None or adapter.find_executable() is None:
+            raise HandoffError(f"'{cmd[0]}' is not installed or not on PATH")
+        with self.store.tx() as c:
+            self.store.add_event(c, handoff_id, actor, "launch_started", detail={"argv0": cmd[0], "extra_args": extra_args or []})
+        try:
+            code = runner(cmd, cwd=self.config.project_root).returncode
+        except OSError as e:
+            with self.store.tx() as c:
+                self.store.add_event(c, handoff_id, actor, "launch_error", detail={"error": str(e)})
+            raise HandoffError(f"could not start {cmd[0]}: {e}") from e
+        with self.store.tx() as c:
+            self.store.add_event(c, handoff_id, actor, "launch_finished", detail={"exit_code": code})
+        return code
 
     def verify(self, handoff_id: str) -> DriftReport:
         pkg = self.get_package(handoff_id)
@@ -741,12 +840,17 @@ class HandoffService:
         with self.store.tx() as c:
             rows = self.store.list(c, self.project_id, EXPIRABLE)
         for r in rows:
+            reason = None
             if r["expires_at"] and r["expires_at"] < now:
+                reason, deadline = "expired", r["expires_at"]
+            elif r["status"] == S.DISPATCHED and r["ack_deadline"] and r["ack_deadline"] < now:
+                reason, deadline = "not acknowledged in time", r["ack_deadline"]
+            if reason:
                 try:
                     with self.store.tx() as c:
                         self.store.transition(
                             c, r["id"], S(r["status"]), S.FAILED, actor="system", kind="expired",
-                            reason="expired", detail={"expires_at": r["expires_at"].isoformat()},
+                            reason=reason, detail={"deadline": deadline.isoformat()},
                         )
                     expired.append(r["id"])
                     if r["destination_agent"] and r["status"] == S.DISPATCHED:

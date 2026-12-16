@@ -4,7 +4,7 @@
 
 When a coding agent hits a usage limit, gets interrupted, or you just want to switch tools, the work in progress is usually lost: what was done, what's left, which files changed, what was tried. This project saves that state as a validated, secret-free **handoff package**. You review it and approve it, and then the next agent picks it up and checks it against the real repository before continuing.
 
-> **Status: Phase 1 (checkpoint and handoff) is complete.** This README describes only what's built so far.
+> **Status: Phase 1 (checkpoint and handoff) and Phase 2 (cross-agent integration) are complete.** This README describes only what's built so far.
 
 ---
 
@@ -90,6 +90,47 @@ When a coding agent hits a usage limit, gets interrupted, or you just want to sw
 
 ---
 
+## What Phase 2 adds: cross-agent integration
+
+### 8. Agent adapters (runtime detection, documented interfaces only)
+- `BaseAgentAdapter`, with `ClaudeCodeAdapter` and `CodexAdapter`, gives every agent one interface: identity, capability detection, session detection, resume prompt, headless command and setup instructions.
+- Detection happens at runtime: is the CLI on `PATH`, and what does `--version` say? `handoff agents` shows the result. If a CLI is missing, that's reported honestly, and the mailbox still works.
+- Adapters use only **officially documented** entry points:
+
+| | Claude Code | Codex CLI |
+|---|---|---|
+| Headless start | `claude -p "<prompt>"` | `codex exec "<prompt>"` (read-only sandbox by default) |
+| MCP registration | `claude mcp add --scope project …` / `.mcp.json` | `codex mcp add …` / `[mcp_servers.…]` in `config.toml` |
+| Edit guard | `PreToolUse` hook (exit code 2 blocks the edit) | none documented, so none claimed |
+| Detect "running inside" | `CLAUDECODE=1` | none documented, so none claimed |
+
+- **Other agents** can be added with `register_adapter(MailboxOnlyAdapter("name", "provider"))` (mailbox only) or by subclassing `BaseAgentAdapter`.
+
+### 9. MCP server
+- `handoff mcp --agent <name>` runs a stdio MCP server. `handoff connect <agent>` prints the exact command or config to register it. Nothing in your agent config is changed for you.
+- Tools: `handoff_checkpoint`, `handoff_inbox`, `handoff_resume`, `handoff_start`, `handoff_complete`, `handoff_verify`, `handoff_project_status`.
+- **There is deliberately no tool to approve, reject, dispatch or launch.** Those stay developer-only.
+- Each agent session starts its own server process, so that process acts as the session identity for acknowledgment and ownership.
+- MCP is used only for interoperability. The state machine and storage stay in the core service.
+
+### 10. One agent per project (project lock)
+- Approving a handoff takes a **project lock**. A second handoff for the same project can't be approved (`ProjectBusy`) until the first one completes, fails or is cancelled.
+- The lock is released automatically on every ending. A stale lock left behind by a crash is reclaimed.
+- `handoff status` and the `handoff_project_status` tool show who owns the project.
+- **Edit guard for Claude Code:** `handoff guard --agent claude-code`, installed as a `PreToolUse` hook, blocks edits while another agent owns the project. If the guard itself errors, it allows the edit, so a bug can't lock you out.
+
+### 11. Retry, reassign and recovery
+- **Ack timeout:** a delivered handoff that isn't acknowledged within 24 hours (configurable) fails, and the package is withdrawn.
+- **`handoff reopen <id>`** sends a failed handoff back for a fresh approval, to the same or a different agent. Approval is never skipped.
+- **`handoff fail <id> --reason ...`** lets you release a handoff whose agent session died.
+- **Delivery attempts, launches, retries and refusals** are all recorded in the audit log.
+
+### 12. Opt-in headless launch
+- `handoff launch <id>` prints the official headless command. `--execute` runs it in the foreground so you see everything. It is developer-only, like `approve`.
+- Extra agent flags go after `--`, for example `handoff launch <id> --execute -- --sandbox workspace-write` lets Codex edit files. Nothing grants permissions by default.
+
+---
+
 ## Quick start
 
 Requires Python 3.11+ and git.
@@ -112,7 +153,14 @@ handoff approve <id> --to codex --instructions "Fix the failing burst test first
 # or: handoff reject <id> --reason "..."   /   handoff cancel <id>
 ```
 
-**3. The destination agent continues** (ask Codex to run):
+**Connect your agents once** (optional, enables MCP tools):
+```bash
+handoff agents                 # what's installed, what each agent supports
+handoff connect codex          # prints `codex mcp add agent-handoff -- ...`
+handoff connect claude-code    # prints `claude mcp add ...` + optional edit-guard hook
+```
+
+**3. The destination agent continues.** Over MCP, it calls `handoff_resume`. Without MCP, ask it to run:
 ```bash
 handoff resume --agent codex              # shows briefing + drift report, acknowledges
 handoff start <id> --agent codex --session <session>
@@ -135,6 +183,14 @@ handoff complete <id> --agent codex --session <session> --summary "what was done
 | `verify <id>` | anyone | Compare the checkpoint with the live workspace |
 | `events <id>` | anyone | Audit log |
 | `schema [package\|input]` | anyone | Print JSON schema |
+| `agents` | anyone | Detect installed agents and their capabilities (`--json`) |
+| `connect <agent>` | developer | Print MCP registration and edit-guard setup for an agent |
+| `mcp --agent <agent>` | agent (started by it) | Run the stdio MCP server |
+| `status` | anyone | Which agent currently owns this project |
+| `guard --agent <agent>` | hook | Exit 2 (block) if another agent owns the project |
+| `launch <id> [--execute] [-- args]` | developer | Start the destination agent headless |
+| `reopen <id>` | developer | Send a failed handoff back for approval |
+| `fail <id> --reason ...` | developer | Mark a handoff failed and release the project |
 | `serve` | developer | Start the local HTTP API (prints the approval token) |
 
 ### HTTP API (`handoff serve`, default `127.0.0.1:8765`)
@@ -143,7 +199,8 @@ handoff complete <id> --agent codex --session <session> --summary "what was done
 |---|---|---|
 | GET | `/api/health`, `/api/agents`, `/api/handoffs`, `/api/handoffs/{id}`, `/api/handoffs/{id}/events`, `/api/handoffs/{id}/verify` | no |
 | POST | `/api/handoffs` (create checkpoint) | no |
-| POST | `/api/handoffs/{id}/approve`, `/reject`, `/cancel`, `/dispatch` | **yes** (`X-Approval-Token`) |
+| GET | `/api/project/status` | no |
+| POST | `/api/handoffs/{id}/approve`, `/reject`, `/cancel`, `/dispatch`, `/reopen`, `/fail` | **yes** (`X-Approval-Token`) |
 
 The API deliberately has no endpoint that runs commands.
 
@@ -162,10 +219,12 @@ src/agent_handoff/
 ├── service.py     Orchestration: the only code that changes handoff state
 ├── mailbox.py     Atomic, tamper-evident filesystem mailbox
 ├── briefing.py    Markdown briefing for the receiving agent
-├── agents.py      Known agents (claude-code, codex) and detection
+├── adapters.py    BaseAgentAdapter, ClaudeCodeAdapter, CodexAdapter, registry
+├── agents.py      Agent identity helpers (backed by the adapter registry)
+├── mcp_server.py  MCP server: handoff tools for agents (no approval tools)
 ├── cli.py         `handoff` command
 └── api.py         FastAPI app
-tests/             59 tests against real temporary git repositories
+tests/             80 tests against real temporary git repositories
 ```
 
 ## Handoff statuses
@@ -179,7 +238,7 @@ Side exits: `REJECTED` and `CANCELLED` (terminal), and `FAILED` (for example on 
 ## Tests
 
 ```bash
-python -m pytest -q        # 59 passed
+python -m pytest -q        # 80 passed
 ```
 
 | Scenario | Covered by |
@@ -199,14 +258,21 @@ python -m pytest -q        # 59 passed
 | Workspace changes after checkpoint | `test_drift_detected_after_checkpoint` |
 | Delivery fails and is retried | `test_delivery_failure_then_retry` |
 | Tampered mailbox files | `test_tampered_mailbox_detected` |
+| Two agents attempt to modify the same project | `test_project_lock_prevents_two_agents`, `test_cli_guard_blocks_other_agent`, `test_stale_lock_is_reclaimed` |
+| Destination fails to acknowledge, then retry or another agent | `test_ack_timeout_then_reassign`, `test_stale_ack_after_reopen_rejected` |
+| Adapters detect capabilities and use documented commands | `test_detect_*`, `test_headless_commands_use_documented_entry_points`, `test_setup_instructions` |
+| Agents work through MCP; no approval over MCP | `test_mcp_tools_end_to_end`, `test_mcp_server_has_no_approval_tools` |
+| Opt-in launch is developer-only | `test_launch_command_and_execution`, `test_cli_launch_prints_by_default_and_refuses_inside_agent` |
+| Upgrading a Phase 1 store | `test_phase1_store_is_migrated` |
 
 ---
 
-## Known limitations of Phase 1
+## Known limitations
 
 - **No automatic usage-limit detection yet.** Handoffs are started manually; the trigger type (`usage_limit`, `session_interrupted`, `manual`, ...) is recorded but not detected.
-- **Delivery is mailbox-only.** After approving, you tell the destination agent to run `handoff resume`.
-- **Only Claude Code is auto-detected** (via `CLAUDECODE=1`). Codex is named with `--agent codex`.
+- **An agent can't be woken up by the system.** Delivery is to the mailbox. The agent picks it up when you start it (MCP `handoff_resume` or the CLI) or when you run `handoff launch --execute`.
+- **Only Claude Code is auto-detected and edit-guarded.** Codex documents neither a "running inside Codex" signal nor an edit-blocking hook, so for Codex the project lock is enforced through the handoff tools only.
+- **The adapters haven't been run against live `claude` / `codex` installs in CI.** They're tested against the documented command shapes.
 - **The approval checks are a safeguard, not a sandbox.** An agent running as the same OS user could in theory get around the terminal check.
 - **Redaction is pattern-based.** Unusual custom secret formats may not be recognized; sensitive files are excluded by name.
 - **No web UI yet.** Review and approval happen in the CLI or through the HTTP API.

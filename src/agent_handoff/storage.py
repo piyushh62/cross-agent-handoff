@@ -29,6 +29,7 @@ from sqlalchemy import (
     TypeDecorator,
     UniqueConstraint,
     create_engine,
+    delete,
     event,
     insert,
     select,
@@ -37,7 +38,12 @@ from sqlalchemy import (
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 
-from .state import HandoffStatus, assert_transition
+from .state import TERMINAL, HandoffStatus, assert_transition
+
+S = HandoffStatus
+
+# Approval takes the project lock; any of these releases it.
+LOCK_RELEASING = frozenset({S.COMPLETED, S.FAILED, S.CANCELLED, S.REJECTED})
 
 
 class UTCDateTime(TypeDecorator):
@@ -75,6 +81,7 @@ handoffs = Table(
     Column("acknowledged_by", JSON),
     Column("claimed_by", JSON),
     Column("delivery_attempts", Integer, nullable=False, default=0),
+    Column("ack_deadline", UTCDateTime),
     Column("row_version", Integer, nullable=False, default=1),
     Column("created_at", UTCDateTime, nullable=False),
     Column("updated_at", UTCDateTime, nullable=False),
@@ -122,12 +129,37 @@ events = Table(
 )
 
 
+# At most one approved-and-unfinished handoff per project, so two agents are
+# never directed to work on the same project at the same time.
+project_locks = Table(
+    "project_locks",
+    metadata,
+    Column("project_id", String(64), primary_key=True),
+    Column("handoff_id", String(64), ForeignKey("handoffs.id"), nullable=False, unique=True),
+    Column("agent", String(64), nullable=False),
+    Column("acquired_at", UTCDateTime, nullable=False),
+)
+
+
 class NotFound(LookupError):
     pass
 
 
 class DuplicateIdempotencyKey(RuntimeError):
     pass
+
+
+class ProjectBusy(RuntimeError):
+    """Another handoff currently owns this project."""
+
+    def __init__(self, project_id: str, owner_handoff: str, owner_agent: str, owner_status: str):
+        super().__init__(
+            f"project is already handed off to {owner_agent} (handoff {owner_handoff[:12]}, {owner_status}); "
+            "finish, cancel or fail that handoff first"
+        )
+        self.owner_handoff = owner_handoff
+        self.owner_agent = owner_agent
+        self.owner_status = owner_status
 
 
 class ConcurrentModification(RuntimeError):
@@ -152,6 +184,16 @@ class Store:
         if url.startswith("sqlite"):
             event.listen(self.engine, "connect", _sqlite_pragmas)
         metadata.create_all(self.engine)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Additive migrations for stores created by older versions."""
+        from sqlalchemy import inspect, text
+
+        cols = {c["name"] for c in inspect(self.engine).get_columns("handoffs")}
+        with self.engine.begin() as conn:
+            if "ack_deadline" not in cols:  # added in Phase 2
+                conn.execute(text("ALTER TABLE handoffs ADD COLUMN ack_deadline TIMESTAMP"))
 
     def dispose(self) -> None:
         self.engine.dispose()
@@ -218,6 +260,9 @@ class Store:
     ) -> None:
         assert_transition(expected, target)
         now = _utcnow()
+        if target == S.APPROVED:
+            agent = (values or {}).get("destination_agent", {}).get("agent", "?")
+            self._acquire_lock(conn, handoff_id, agent, now)
         res = conn.execute(
             update(handoffs)
             .where(handoffs.c.id == handoff_id, handoffs.c.status == str(expected))
@@ -234,7 +279,35 @@ class Store:
             raise ConcurrentModification(
                 f"handoff {handoff_id} is {current}, expected {expected} (changed by another process?)"
             )
+        if target in LOCK_RELEASING:
+            conn.execute(delete(project_locks).where(project_locks.c.handoff_id == handoff_id))
         self.add_event(conn, handoff_id, actor, kind, expected, target, dict(detail or {}), at=now)
+
+    # ------------------------------------------------------------------ #
+    # Project lock
+    # ------------------------------------------------------------------ #
+    def _acquire_lock(self, conn: Connection, handoff_id: str, agent: str, now: datetime) -> None:
+        project_id = self.get(conn, handoff_id)["project_id"]
+        held = self.get_lock(conn, project_id)
+        if held and held["handoff_id"] != handoff_id:
+            owner = conn.execute(select(handoffs.c.status).where(handoffs.c.id == held["handoff_id"])).scalar()
+            if owner is None or S(owner) in TERMINAL or S(owner) == S.FAILED:
+                # Stale lock (e.g. process died mid-release): reclaim it.
+                conn.execute(delete(project_locks).where(project_locks.c.project_id == project_id))
+            else:
+                raise ProjectBusy(project_id, held["handoff_id"], held["agent"], owner)
+        elif held:
+            return
+        try:
+            conn.execute(
+                insert(project_locks).values(project_id=project_id, handoff_id=handoff_id, agent=agent, acquired_at=now)
+            )
+        except IntegrityError as e:  # lost a race with another approval
+            raise ProjectBusy(project_id, "?", "another agent", "APPROVED") from e
+
+    def get_lock(self, conn: Connection, project_id: str) -> dict[str, Any] | None:
+        r = conn.execute(select(project_locks).where(project_locks.c.project_id == project_id)).mappings().first()
+        return dict(r) if r else None
 
     def update_fields(
         self, conn: Connection, handoff_id: str, expected: HandoffStatus, values: Mapping[str, Any]

@@ -18,7 +18,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from .agents import KNOWN_AGENTS, UnknownAgent, resolve_agent
+from .adapters import all_adapters
+from .agents import UnknownAgent, resolve_agent
 from .models import AuditEvent, CheckpointInput, DriftReport, HandoffPackage, HandoffSummary, HandoffTrigger
 from .security import SecretLeakError
 from .service import (
@@ -30,7 +31,7 @@ from .service import (
     WrongAgent,
 )
 from .state import HandoffStatus, InvalidTransition
-from .storage import ConcurrentModification, NotFound
+from .storage import ConcurrentModification, NotFound, ProjectBusy
 
 
 class CreateHandoffRequest(BaseModel):
@@ -96,7 +97,7 @@ def create_app(config: HandoffConfig, *, approval_token: str) -> FastAPI:
     async def _ua(_, e: UnknownAgent):
         return JSONResponse(status_code=422, content={"detail": str(e)})
 
-    for exc in (HandoffError, InvalidTransition, ConcurrentModification, DuplicateAcknowledgment, DuplicateExecution):
+    for exc in (HandoffError, InvalidTransition, ConcurrentModification, ProjectBusy, DuplicateAcknowledgment, DuplicateExecution):
         app.add_exception_handler(exc, lambda _, e: JSONResponse(status_code=409, content={"detail": str(e)}))
 
     # ------------------------------------------------------------------ #
@@ -105,8 +106,13 @@ def create_app(config: HandoffConfig, *, approval_token: str) -> FastAPI:
         return {"status": "ok", "project": str(config.project_root)}
 
     @app.get("/api/agents")
-    def agents() -> list[dict[str, str]]:
-        return [a.model_dump(mode="json", exclude_none=True) for a in KNOWN_AGENTS.values()]
+    def agents() -> list[dict[str, Any]]:
+        """Adapters with runtime-detected installation and capabilities."""
+        return [a.detect().to_dict() for a in all_adapters()]
+
+    @app.get("/api/project/status")
+    def project_status() -> dict[str, Any]:
+        return svc.project_status()
 
     @app.get("/api/handoffs", response_model=list[HandoffSummary])
     def list_handoffs(status: Annotated[list[HandoffStatus] | None, Query()] = None):
@@ -156,6 +162,14 @@ def create_app(config: HandoffConfig, *, approval_token: str) -> FastAPI:
     @app.post("/api/handoffs/{handoff_id}/reject", response_model=HandoffSummary)
     def reject(handoff_id: str, req: ReasonRequest, actor: Developer):
         return svc.reject(svc.resolve_id(handoff_id), actor=actor, reason=req.reason)
+
+    @app.post("/api/handoffs/{handoff_id}/reopen", response_model=HandoffSummary)
+    def reopen(handoff_id: str, actor: Developer):
+        return svc.reopen(svc.resolve_id(handoff_id), actor=actor)
+
+    @app.post("/api/handoffs/{handoff_id}/fail", response_model=HandoffSummary)
+    def fail(handoff_id: str, req: ReasonRequest, actor: Developer):
+        return svc.fail(svc.resolve_id(handoff_id), actor=actor, reason=req.reason or "marked failed by developer")
 
     @app.post("/api/handoffs/{handoff_id}/cancel", response_model=HandoffSummary)
     def cancel(handoff_id: str, req: ReasonRequest, actor: Developer):

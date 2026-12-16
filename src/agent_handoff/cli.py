@@ -14,6 +14,7 @@ import argparse
 import getpass
 import json
 import os
+import subprocess
 import sys
 import uuid
 from datetime import timedelta
@@ -22,12 +23,13 @@ from typing import Callable
 
 from pydantic import ValidationError
 
-from .agents import KNOWN_AGENTS, UnknownAgent, detect_current_agent, resolve_agent, running_inside_agent
+from .adapters import all_adapters, default_server_argv, get_adapter
+from .agents import UnknownAgent, detect_current_agent, known_agents, resolve_agent, running_inside_agent
 from .models import CheckpointInput, HandoffPackage, HandoffSummary, HandoffTrigger
 from .security import SecretLeakError
 from .service import HandoffConfig, HandoffError, HandoffService, load_checkpoint_input
 from .state import HandoffStatus, InvalidTransition
-from .storage import ConcurrentModification, NotFound
+from .storage import ConcurrentModification, NotFound, ProjectBusy
 
 # Indirection points so tests can simulate a terminal.
 is_interactive: Callable[[], bool] = lambda: sys.stdin.isatty() and sys.stdout.isatty()  # noqa: E731
@@ -130,7 +132,7 @@ def _print_review(pkg: HandoffPackage, s: HandoffSummary) -> None:
         p("Validation:")
         for f in pkg.validation:
             p(f"  [{f.severity}] {f.code}: {f.message}")
-    p(f"Agents available: {', '.join(sorted(KNOWN_AGENTS))}")
+    p(f"Agents available: {', '.join(sorted(known_agents()))}")
 
 
 # --------------------------------------------------------------------------- #
@@ -230,13 +232,29 @@ def cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_approve(args: argparse.Namespace) -> int:
+def _refuse_unless_developer(action: str) -> bool:
     if running_inside_agent() or not is_interactive():
         print(
-            "Refusing to approve: approval must be given by the developer in an interactive terminal,\n"
+            f"Refusing to {action}: this must be done by the developer in an interactive terminal,\n"
             "not by an agent or a script. Run this command yourself.",
             file=sys.stderr,
         )
+        return True
+    return False
+
+
+def _print_next_steps(svc: HandoffService, hid: str, agent: str) -> None:
+    adapter = get_adapter(agent)
+    print("")
+    print(f"Next, start {adapter.display_name if adapter else agent} in this project and tell it:")
+    print(f"  {adapter.resume_prompt(hid) if adapter else f'Run: handoff resume {hid[:12]} --agent {agent}'}")
+    if adapter and adapter.find_executable() and adapter.headless_command(hid):
+        print("")
+        print(f"Or launch it headless now (you watch the output):  handoff launch {hid[:12]} --execute")
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    if _refuse_unless_developer("approve"):
         return 3
     svc = _service(args)
     hid = _id(svc, args.id)
@@ -269,9 +287,7 @@ def cmd_approve(args: argparse.Namespace) -> int:
         return 0
     path = svc.dispatch(hid, actor=_developer())
     print(f"Delivered to {dest.agent}'s mailbox: {path}")
-    print("")
-    print(f"In {dest.agent}, ask it to run:")
-    print(f"  handoff resume {hid[:12]} --agent {dest.agent}")
+    _print_next_steps(svc, hid, dest.agent)
     return 0
 
 
@@ -387,6 +403,113 @@ def cmd_events(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_agents(args: argparse.Namespace) -> int:
+    statuses = [a.detect() for a in all_adapters()]
+    if args.json:
+        print(json.dumps([s.to_dict() for s in statuses], indent=2))
+        return 0
+    for st in statuses:
+        state = f"installed ({st.version})" if st.installed else "not installed"
+        print(f"{st.agent:<12} {st.display_name:<14} {state}")
+        print(f"{'':<12} capabilities: {', '.join(st.capabilities)}")
+        for n in st.notes:
+            print(f"{'':<12} note: {n}")
+    return 0
+
+
+def cmd_connect(args: argparse.Namespace) -> int:
+    adapter = get_adapter(args.agent)
+    if adapter is None:
+        raise UnknownAgent(f"unknown agent '{args.agent}'")
+    root = str(HandoffConfig.for_project(args.project).project_root)
+    setup = adapter.setup(default_server_argv(root, adapter.agent))
+    print(f"Connecting {adapter.display_name} to this project. Nothing is changed for you; run or paste these yourself.\n")
+    if setup.mcp_command:
+        print("1. Register the handoff MCP server:")
+        print("   " + subprocess.list2cmdline(setup.mcp_command))
+        print("")
+    if setup.mcp_config_snippet:
+        print("   ...or add it to the config file directly:")
+        print(setup.mcp_config_snippet)
+        print("")
+    if setup.guard_snippet:
+        print("2. Optional: block edits while another agent owns this project:")
+        print(setup.guard_snippet)
+        print("")
+    for n in setup.notes:
+        print(f"Note: {n}")
+    return 0
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from .mcp_server import run_stdio
+
+    run_stdio(HandoffConfig.for_project(args.project), args.agent)
+    return 0
+
+
+def cmd_guard(args: argparse.Namespace) -> int:
+    """PreToolUse-style hook: exit 2 (block) if another agent owns the
+    project. Fails open on internal errors so a bug here never locks the
+    developer out of their own agent."""
+    try:
+        if not sys.stdin.isatty():
+            sys.stdin.read()  # hook payload; not needed beyond draining
+        svc = _service(args)
+        try:
+            allowed, why = svc.edit_allowed(args.agent)
+        finally:
+            svc.close()
+    except Exception as e:  # noqa: BLE001
+        print(f"handoff guard: check skipped ({e})", file=sys.stderr)
+        return 0
+    if allowed:
+        return 0
+    print(why, file=sys.stderr)
+    return 2
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    svc = _service(args)
+    st = svc.project_status()
+    if not st["locked"]:
+        print("No agent currently owns this project.")
+    else:
+        print(f"Owned by {st['agent']} via handoff {st['handoff_id'][:12]} ({st['status']}), since {st['acquired_at']}")
+    return 0
+
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    svc = _service(args)
+    hid = _id(svc, args.id)
+    extra = args.extra
+    cmd = svc.launch_command(hid, extra)
+    if not args.execute:
+        print("Headless command (not run; add --execute to run it here):")
+        print("  " + subprocess.list2cmdline(cmd))
+        return 0
+    if _refuse_unless_developer("launch an agent"):
+        return 3
+    code = svc.launch(hid, actor=_developer(), extra_args=extra)
+    print(f"\n{cmd[0]} exited with code {code}. Check progress with: handoff show {hid[:12]}")
+    return code
+
+
+def cmd_reopen(args: argparse.Namespace) -> int:
+    svc = _service(args)
+    s = svc.reopen(_id(svc, args.id), actor=_developer())
+    print(f"Handoff {s.handoff_id[:12]} is back in {s.status.value}. Approve it again, to the same or another agent:")
+    print(f"  handoff approve {s.handoff_id[:12]} --to <agent>")
+    return 0
+
+
+def cmd_fail(args: argparse.Namespace) -> int:
+    svc = _service(args)
+    s = svc.fail(_id(svc, args.id), actor=_developer(), reason=args.reason)
+    print(f"Handoff {s.handoff_id[:12]} marked FAILED; the project lock is released. Use `handoff reopen` to retry.")
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     import secrets
 
@@ -424,7 +547,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--test-command", help="run this test command and record the real result")
 
     cp = sub.add_parser("checkpoint", help="save progress and queue a handoff for approval")
-    cp.add_argument("--agent", help=f"source agent ({', '.join(KNOWN_AGENTS)}); auto-detected if possible")
+    cp.add_argument("--agent", help=f"source agent ({', '.join(known_agents())}); auto-detected if possible")
     cp.add_argument("--session", help="source agent session id")
     cp.add_argument("--trigger", default="manual", choices=[t.value for t in HandoffTrigger])
     cp.add_argument("--idempotency-key")
@@ -501,6 +624,43 @@ def build_parser() -> argparse.ArgumentParser:
     ep.add_argument("id")
     ep.set_defaults(fn=cmd_events)
 
+    ag = sub.add_parser("agents", help="detect installed agents and their capabilities")
+    ag.add_argument("--json", action="store_true")
+    ag.set_defaults(fn=cmd_agents)
+
+    cn = sub.add_parser("connect", help="show how to connect an agent (MCP server, edit guard)")
+    cn.add_argument("agent")
+    cn.set_defaults(fn=cmd_connect)
+
+    mp = sub.add_parser("mcp", help="run the MCP server over stdio (started by the agent)")
+    mp.add_argument("--agent", required=True)
+    mp.set_defaults(fn=cmd_mcp)
+
+    gd = sub.add_parser("guard", help="edit-guard hook: exits 2 if another agent owns the project")
+    gd.add_argument("--agent", required=True)
+    gd.set_defaults(fn=cmd_guard)
+
+    st = sub.add_parser("status", help="which agent currently owns this project")
+    st.set_defaults(fn=cmd_status)
+
+    ln = sub.add_parser(
+        "launch",
+        help="(developer) start the destination agent headless on a dispatched handoff",
+        epilog="Extra arguments for the agent CLI go after --, e.g. `handoff launch <id> --execute -- --sandbox workspace-write`",
+    )
+    ln.add_argument("id")
+    ln.add_argument("--execute", action="store_true", help="actually run it (otherwise just print the command)")
+    ln.set_defaults(fn=cmd_launch)
+
+    ro = sub.add_parser("reopen", help="send a FAILED handoff back for approval (retry or another agent)")
+    ro.add_argument("id")
+    ro.set_defaults(fn=cmd_reopen)
+
+    fl = sub.add_parser("fail", help="mark a handoff failed (e.g. the agent session died)")
+    fl.add_argument("id")
+    fl.add_argument("--reason", required=True)
+    fl.set_defaults(fn=cmd_fail)
+
     sv = sub.add_parser("serve", help="run the local HTTP API")
     sv.add_argument("--host", default="127.0.0.1")
     sv.add_argument("--port", type=int, default=8765)
@@ -514,7 +674,16 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
         except (AttributeError, ValueError):
             pass
-    args = build_parser().parse_args(argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    extra: list[str] = []
+    if "--" in argv:  # everything after `--` is passed through to the agent CLI (launch only)
+        i = argv.index("--")
+        argv, extra = argv[:i], argv[i + 1 :]
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if extra and args.command != "launch":
+        parser.error("arguments after -- are only accepted by `launch`")
+    args.extra = extra
     try:
         return args.fn(args)
     except (
@@ -523,6 +692,7 @@ def main(argv: list[str] | None = None) -> int:
         UnknownAgent,
         InvalidTransition,
         ConcurrentModification,
+        ProjectBusy,
         SecretLeakError,
         ValidationError,
         json.JSONDecodeError,
