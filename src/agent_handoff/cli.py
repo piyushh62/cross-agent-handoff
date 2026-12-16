@@ -29,7 +29,7 @@ from .models import CheckpointInput, HandoffPackage, HandoffSummary, HandoffTrig
 from .security import SecretLeakError
 from .service import HandoffConfig, HandoffError, HandoffService, load_checkpoint_input
 from .state import HandoffStatus, InvalidTransition
-from .storage import ConcurrentModification, NotFound, ProjectBusy
+from .storage import ConcurrentModification, NotFound, ProjectBusy, sha256_text
 
 # Indirection points so tests can simulate a terminal.
 is_interactive: Callable[[], bool] = lambda: sys.stdin.isatty() and sys.stdout.isatty()  # noqa: E731
@@ -229,6 +229,28 @@ def cmd_show(args: argparse.Namespace) -> int:
         print(pkg.model_dump_json(indent=2))
         return 0
     _print_review(pkg, svc.get_summary(hid))
+    return 0
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    svc = _service(args)
+    pkg = svc.get_package(_id(svc, args.id), args.revision)
+    ref = pkg.workspace.git_diff_reference
+    if ref is None:
+        print("No stored diff for this handoff.")
+        return 0
+    try:
+        home = svc.config.home.resolve()
+        path = (home / ref.path).resolve()
+        if not path.is_relative_to(home):
+            raise HandoffError("stored diff path is outside the handoff store")
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeError, RuntimeError) as exc:
+        raise HandoffError("could not read stored diff") from exc
+    if sha256_text(text) != ref.sha256:
+        raise HandoffError("stored diff does not match the checkpoint hash")
+    svc.redactor.assert_no_secrets(text)
+    print(text, end="")
     return 0
 
 
@@ -570,6 +592,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true")
     sp.add_argument("--revision", type=int)
     sp.set_defaults(fn=cmd_show)
+
+    diffp = sub.add_parser("diff", help="print the stored redacted diff")
+    diffp.add_argument("id")
+    diffp.add_argument("--revision", type=int)
+    diffp.set_defaults(fn=cmd_diff)
 
     ap_ = sub.add_parser("approve", help="(developer) approve and deliver a handoff")
     ap_.add_argument("id")

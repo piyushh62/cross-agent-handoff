@@ -174,6 +174,7 @@ handoff complete <id> --agent codex --session <session> --summary "what was done
 | `checkpoint` | source agent / developer | Save progress and queue a handoff for approval |
 | `recheckpoint <id>` | source agent / developer | Capture a new revision (voids the earlier review) |
 | `list`, `show <id>` | developer | List and review handoffs (`--json` for raw package) |
+| `diff <id> [--revision N]` | developer | Print the stored redacted checkpoint diff |
 | `approve <id> --to <agent>` | developer | Approve and deliver (interactive only) |
 | `reject <id>`, `cancel <id>` | developer | Stop a handoff |
 | `dispatch <id>` | developer | Retry delivery of an approved handoff |

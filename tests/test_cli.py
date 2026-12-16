@@ -95,3 +95,38 @@ def test_unknown_destination_rejected(capsys, repo, tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "is_interactive", lambda: True)
     code, _, err = run(capsys, repo, "approve", hid, "--to", "mystery-agent")
     assert code == 2 and "unknown agent" in err
+
+
+def test_diff_prints_stored_redacted_diff(capsys, repo, tmp_path):
+    hid = _checkpoint(capsys, repo, tmp_path)
+    svc = cli.HandoffService(cli.HandoffConfig.for_project(repo))
+    ref = svc.get_package(hid).workspace.git_diff_reference
+    assert ref is not None
+    stored = (svc.config.home / ref.path).read_bytes().decode("utf-8")
+    assert "return 2" in stored
+    (repo / "app" / "main.py").write_text("def handler():\n    return 3\n", encoding="utf-8")
+    code, out, err = run(capsys, repo, "diff", hid, "--revision", "1")
+    assert code == 0, err
+    assert out == stored
+    assert "return 3" not in out
+
+
+def test_diff_no_stored_diff(capsys, repo):
+    code, out, err = run(capsys, repo, "checkpoint", "--agent", "claude-code", "--objective", "Review clean project")
+    assert code == 0, err
+    hid = re.search(r"Handoff ([0-9a-f]{32})", out).group(1)
+    code, out, err = run(capsys, repo, "diff", hid)
+    assert code == 0, err
+    assert "No stored diff" in out
+
+
+def test_diff_refuses_tampered_file(capsys, repo, tmp_path):
+    hid = _checkpoint(capsys, repo, tmp_path)
+    svc = cli.HandoffService(cli.HandoffConfig.for_project(repo))
+    ref = svc.get_package(hid).workspace.git_diff_reference
+    assert ref is not None
+    (svc.config.home / ref.path).write_text("tampered", encoding="utf-8")
+    code, out, err = run(capsys, repo, "diff", hid)
+    assert code == 2
+    assert not out
+    assert "checkpoint hash" in err
