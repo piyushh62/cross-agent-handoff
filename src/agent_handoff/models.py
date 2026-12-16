@@ -275,6 +275,10 @@ class HandoffSummary(_Model):
     updated_at: datetime
     expires_at: datetime | None
     status_reason: str | None = None
+    acknowledged_by: dict | None = None
+    claimed_by: dict | None = None
+    delivery_attempts: int = 0
+    ack_deadline: datetime | None = None
 
 
 class AuditEvent(_Model):

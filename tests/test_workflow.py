@@ -371,3 +371,10 @@ def test_non_git_workspace(tmp_path, claude, clock):
         assert pkg.workspace.changes[0].provenance == Provenance.REPORTED
     finally:
         svc.close()
+
+
+def test_test_command_output_does_not_cause_drift(svc, claude, work_in_progress, repo):
+    # A test run that writes a file (like a cache) must not make the fresh checkpoint look stale.
+    cmd = 'python -c "open(\'.test-cache\', \'w\').write(\'x\')"'
+    hid = svc.create_handoff(work_in_progress, claude, actor="t", test_command=cmd).handoff_id
+    assert svc.verify(hid).clean

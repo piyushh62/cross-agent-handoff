@@ -355,6 +355,9 @@ class HandoffService:
         created_at: datetime,
         expires_at: datetime,
     ) -> HandoffPackage:
+        # Run tests first: anything the test run writes (caches, reports) is then
+        # part of the snapshot rather than showing up as drift straight away.
+        executed = self._run_tests(test_command) if test_command else None
         snapshot = self.inspector.snapshot()
         changes, findings = validate_claims(data, snapshot, str(self.inspector.root))
         snapshot = snapshot.model_copy(update={"changes": changes})
@@ -396,8 +399,8 @@ class HandoffService:
         tests: list[TestResult] = [
             TestResult(command=t.command, outcome=t.outcome, summary=t.summary, source="reported") for t in data.test_results
         ]
-        if test_command:
-            tests.append(self._run_tests(test_command))
+        if executed:
+            tests.append(executed)
 
         pkg_dict: dict[str, Any] = HandoffPackage(
             handoff_id=hid,
@@ -826,6 +829,15 @@ class HandoffService:
             self.store.add_event(c, handoff_id, actor, "launch_finished", detail={"exit_code": code})
         return code
 
+    def diff_text(self, handoff_id: str) -> str | None:
+        """The stored (already redacted) diff for the latest package."""
+        ref = self.get_package(handoff_id).workspace.git_diff_reference
+        if ref is None:
+            return None
+        text = (self.config.home / ref.path).read_bytes().decode("utf-8")
+        self.redactor.assert_no_secrets(text)
+        return text
+
     def verify(self, handoff_id: str) -> DriftReport:
         pkg = self.get_package(handoff_id)
         return compare_workspace(pkg.workspace, self.inspector.snapshot())
@@ -874,6 +886,10 @@ def _summary(row: dict[str, Any]) -> HandoffSummary:
         updated_at=row["updated_at"],
         expires_at=row["expires_at"],
         status_reason=row["status_reason"],
+        acknowledged_by=row.get("acknowledged_by"),
+        claimed_by=row.get("claimed_by"),
+        delivery_attempts=row.get("delivery_attempts") or 0,
+        ack_deadline=row.get("ack_deadline"),
     )
 
 

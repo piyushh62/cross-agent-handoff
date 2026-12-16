@@ -518,7 +518,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from .api import create_app
 
     token = secrets.token_urlsafe(24)
-    app = create_app(HandoffConfig.for_project(args.project), approval_token=token)
+    hosts = None if args.host in ("127.0.0.1", "localhost", "::1") else ["127.0.0.1", "localhost", "::1", args.host]
+    app = create_app(HandoffConfig.for_project(args.project), approval_token=token, allowed_hosts=hosts)
+    print(f"Open http://{'127.0.0.1' if args.host in ('0.0.0.0', '::') else args.host}:{args.port}/")
     print(f"Approval token (enter it in the UI to approve handoffs; never stored on disk): {token}")
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     return 0
