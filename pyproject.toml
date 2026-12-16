@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "agent-handoff"
 version = "0.1.0"
 description = "Developer-approved handoffs between AI coding agents (Claude Code, Codex, ...)"
 requires-python = ">=3.11"
+license = "MIT"
+readme = "README.md"
 dependencies = [
     "pydantic>=2.6",
     "SQLAlchemy>=2.0",

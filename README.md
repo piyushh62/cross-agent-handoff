@@ -211,3 +211,13 @@ python -m pytest -q        # 59 passed
 - **Redaction is pattern-based.** Unusual custom secret formats may not be recognized; sensitive files are excluded by name.
 - **No web UI yet.** Review and approval happen in the CLI or through the HTTP API.
 - **Expiry is checked lazily** whenever the tool is used; there is no background job.
+
+---
+
+## Contributing
+
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, ground rules and good first issues.
+
+## License
+
+[MIT](LICENSE)
