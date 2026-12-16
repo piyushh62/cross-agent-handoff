@@ -14,8 +14,10 @@ Invariants enforced here:
 
 from __future__ import annotations
 
+import functools
 import json
 import os
+import shutil
 import subprocess
 import uuid
 from dataclasses import dataclass, field
@@ -108,6 +110,12 @@ class HandoffConfig:
     database_url: str
     default_ttl: timedelta = DEFAULT_TTL
     ack_timeout: timedelta = DEFAULT_ACK_TIMEOUT
+    # A checkpoint that is still DRAFT after this long was interrupted
+    # (the process building it was killed).
+    draft_timeout: timedelta = timedelta(minutes=15)
+    # IN_PROGRESS with no activity for this long is reported (not failed):
+    # the agent session may have died.
+    idle_warning: timedelta = timedelta(hours=24)
 
     @classmethod
     def for_project(cls, path: Path | str = ".", database_url: str | None = None) -> HandoffConfig:
@@ -137,6 +145,53 @@ class Received:
     drift: DriftReport
     mailbox_path: Path
     status: HandoffStatus
+
+
+def _retry_conflicts(fn):
+    """Re-run a read-then-compare-and-set operation when another process
+    changed the handoff in between. The re-run sees the new state, so the
+    caller gets the meaningful answer (e.g. "already acknowledged by session
+    X", or an idempotent success) instead of a bare ConcurrentModification.
+    Safe because every wrapped operation commits all-or-nothing."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        for attempt in range(4):
+            try:
+                return fn(*args, **kwargs)
+            except ConcurrentModification:
+                if attempt == 3:
+                    raise
+        raise AssertionError("unreachable")
+
+    return wrapper
+
+
+@dataclass
+class RecoveryReport:
+    """What ``recover()`` repaired and what still needs the developer."""
+
+    expired: list[str] = field(default_factory=list)
+    interrupted_checkpoints: list[str] = field(default_factory=list)
+    finished_deliveries: list[str] = field(default_factory=list)
+    removed_mailbox_entries: list[str] = field(default_factory=list)
+    removed_temp_dirs: list[str] = field(default_factory=list)
+    needs_dispatch: list[str] = field(default_factory=list)
+    possibly_abandoned: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def repaired(self) -> int:
+        return sum(
+            len(x)
+            for x in (
+                self.expired,
+                self.interrupted_checkpoints,
+                self.finished_deliveries,
+                self.removed_mailbox_entries,
+                self.removed_temp_dirs,
+            )
+        )
 
 
 @dataclass
@@ -249,6 +304,11 @@ class HandoffService:
         if idempotency_key:
             with self.store.tx() as c:
                 existing = self.store.get_by_idempotency_key(c, idempotency_key)
+            if existing and self._checkpoint_abandoned(existing):
+                # The earlier attempt never produced a checkpoint (it failed
+                # or its process was killed): retrying starts over.
+                self._release_idempotency_key(existing)
+                existing = None
             if existing:
                 return _summary(existing)
 
@@ -496,6 +556,7 @@ class HandoffService:
     # ------------------------------------------------------------------ #
     # Stage 4: developer decision
     # ------------------------------------------------------------------ #
+    @_retry_conflicts
     def approve(
         self,
         handoff_id: str,
@@ -548,6 +609,7 @@ class HandoffService:
             )
             return _summary(self.store.get(c, handoff_id))
 
+    @_retry_conflicts
     def reject(self, handoff_id: str, *, actor: str, reason: str | None = None) -> HandoffSummary:
         with self.store.tx() as c:
             row = self.store.get(c, handoff_id)
@@ -561,6 +623,7 @@ class HandoffService:
             )
             return _summary(self.store.get(c, handoff_id))
 
+    @_retry_conflicts
     def cancel(self, handoff_id: str, *, actor: str, reason: str | None = None) -> HandoffSummary:
         with self.store.tx() as c:
             row = self.store.get(c, handoff_id)
@@ -610,23 +673,38 @@ class HandoffService:
         try:
             path = self.mailbox.deliver(dest.agent, handoff_id, files)
         except (OSError, MailboxError) as e:
-            with self.store.tx() as c:
-                self.store.update_fields(
-                    c, handoff_id, S.APPROVED, {"delivery_attempts": row["delivery_attempts"] + 1}
-                )
-                self.store.add_event(c, handoff_id, actor, "delivery_error", detail={"error": str(e)})
+            try:
+                with self.store.tx() as c:
+                    self.store.update_fields(
+                        c, handoff_id, S.APPROVED, {"delivery_attempts": row["delivery_attempts"] + 1}
+                    )
+                    self.store.add_event(c, handoff_id, actor, "delivery_error", detail={"error": str(e)})
+            except ConcurrentModification:
+                if self._dispatched_elsewhere(handoff_id, dest.agent, files):
+                    return self.mailbox.path(dest.agent, handoff_id)
+                raise
             raise DeliveryFailed(str(e)) from e
 
-        with self.store.tx() as c:
-            self.store.transition(
-                c, handoff_id, S.APPROVED, S.DISPATCHED, actor=actor, kind="dispatched",
-                detail={"channel": "mailbox", "path": str(path), "agent": dest.agent},
-                values={
-                    "delivery_attempts": row["delivery_attempts"] + 1,
-                    "ack_deadline": self.now() + self.config.ack_timeout,
-                },
-            )
+        try:
+            with self.store.tx() as c:
+                self.store.transition(
+                    c, handoff_id, S.APPROVED, S.DISPATCHED, actor=actor, kind="dispatched",
+                    detail={"channel": "mailbox", "path": str(path), "agent": dest.agent},
+                    values={
+                        "delivery_attempts": row["delivery_attempts"] + 1,
+                        "ack_deadline": self.now() + self.config.ack_timeout,
+                    },
+                )
+        except ConcurrentModification:
+            if self._dispatched_elsewhere(handoff_id, dest.agent, files):
+                return path
+            raise
         return path
+
+    def _dispatched_elsewhere(self, handoff_id: str, agent: str, files: dict[str, str]) -> bool:
+        """True if a concurrent dispatch already delivered exactly this package."""
+        status = self.get_summary(handoff_id).status
+        return status in RELEASED and self.mailbox.matches(agent, handoff_id, files)
 
     def inbox(self, agent: str) -> list[HandoffSummary]:
         self.expire_stale()
@@ -663,6 +741,7 @@ class HandoffService:
             status=status,
         )
 
+    @_retry_conflicts
     def acknowledge(self, handoff_id: str, agent: str, session_id: str) -> AckResult:
         """Destination agent confirms receipt. Exactly one session can own a
         handoff; repeat acks from that session are no-ops."""
@@ -705,6 +784,7 @@ class HandoffService:
             self.store.add_event(c, handoff_id, actor, kind, detail=detail)
         raise exc
 
+    @_retry_conflicts
     def start(self, handoff_id: str, agent: str, session_id: str) -> HandoffSummary:
         with self.store.tx() as c:
             row = self.store.get(c, handoff_id)
@@ -731,6 +811,7 @@ class HandoffService:
             )
             return _summary(self.store.get(c, handoff_id))
 
+    @_retry_conflicts
     def complete(self, handoff_id: str, agent: str, session_id: str, summary: str | None = None) -> HandoffSummary:
         with self.store.tx() as c:
             row = self.store.get(c, handoff_id)
@@ -746,6 +827,7 @@ class HandoffService:
             )
             return _summary(self.store.get(c, handoff_id))
 
+    @_retry_conflicts
     def fail(self, handoff_id: str, *, actor: str, reason: str) -> HandoffSummary:
         """Mark a handoff failed (e.g. the destination session died). Releases
         the project lock and withdraws any undelivered package."""
@@ -757,6 +839,7 @@ class HandoffService:
         self._withdraw(row)
         return self.get_summary(handoff_id)
 
+    @_retry_conflicts
     def reopen(self, handoff_id: str, *, actor: str) -> HandoffSummary:
         """Send a FAILED handoff back for a fresh developer approval, e.g. to
         retry with the same agent or pick a different one. The checkpoint is
@@ -863,6 +946,104 @@ class HandoffService:
     # ------------------------------------------------------------------ #
     # Maintenance
     # ------------------------------------------------------------------ #
+    def _checkpoint_abandoned(self, row: dict[str, Any]) -> bool:
+        if row["checkpoint_revision"] >= 1:
+            return False
+        if row["status"] == S.FAILED:
+            return True
+        return row["status"] == S.DRAFT and self.now() - row["created_at"] > self.config.draft_timeout
+
+    def _release_idempotency_key(self, row: dict[str, Any]) -> None:
+        with self.store.tx() as c:
+            if row["status"] == S.DRAFT:
+                self.store.transition(
+                    c, row["id"], S.DRAFT, S.FAILED, actor="system:recovery", kind="expired",
+                    reason="checkpoint interrupted before it finished",
+                )
+            self.store.update_fields(c, row["id"], S.FAILED, {"idempotency_key": None})
+            self.store.add_event(c, row["id"], "system:recovery", "idempotency_key_released", detail={})
+
+    # ------------------------------------------------------------------ #
+    # Crash recovery
+    # ------------------------------------------------------------------ #
+    def recover(self) -> RecoveryReport:
+        """Repair what an interrupted process can leave behind. Safe to run
+        at any time and repeatedly; it never approves or delivers anything
+        the developer has not approved.
+
+        * expire handoffs past their deadline (as ``expire_stale``)
+        * fail checkpoints stuck in DRAFT (their process was killed)
+        * finish a delivery whose files reached the mailbox but whose status
+          update did not (crash between the two steps)
+        * remove mailbox entries that no agent may act on any more, and
+          half-written temp directories
+        * report approved-but-undelivered and long-idle handoffs
+        """
+        rep = RecoveryReport(expired=self.expire_stale())
+        now = self.now()
+        with self.store.tx() as c:
+            rows = {r["id"]: r for r in self.store.list(c, self.project_id)}
+
+        for r in rows.values():
+            if r["status"] == S.DRAFT and now - r["created_at"] > self.config.draft_timeout:
+                try:
+                    with self.store.tx() as c:
+                        self.store.transition(
+                            c, r["id"], S.DRAFT, S.FAILED, actor="system:recovery", kind="expired",
+                            reason="checkpoint interrupted before it finished",
+                        )
+                    rep.interrupted_checkpoints.append(r["id"])
+                except ConcurrentModification:
+                    pass
+            elif r["status"] == S.APPROVED:
+                dest = (r["destination_agent"] or {}).get("agent")
+                if dest and self.mailbox.exists(dest, r["id"]):
+                    try:
+                        self.dispatch(r["id"], actor="system:recovery")
+                        rep.finished_deliveries.append(r["id"])
+                    except Exception as e:  # noqa: BLE001
+                        rep.errors.append(f"{r['id'][:12]}: could not finish delivery: {e}")
+                else:
+                    rep.needs_dispatch.append(r["id"])
+            elif r["status"] == S.IN_PROGRESS and now - r["updated_at"] > self.config.idle_warning:
+                rep.possibly_abandoned.append(r["id"])
+
+        with self.store.tx() as c:
+            rows = {r["id"]: r for r in self.store.list(c, self.project_id)}
+        root = self.mailbox.root
+        if root.exists():
+            for agent_dir in [p for p in root.iterdir() if p.is_dir()]:
+                for entry in agent_dir.iterdir():
+                    if entry.name.startswith("."):
+                        # temp dir of an interrupted delivery (".<id>.<random>")
+                        age = datetime.now(UTC).timestamp() - entry.stat().st_mtime
+                        if age > 600:
+                            shutil.rmtree(entry, ignore_errors=True)
+                            rep.removed_temp_dirs.append(f"{agent_dir.name}/{entry.name}")
+                        continue
+                    row = rows.get(entry.name)
+                    if row is None:
+                        # Unknown to this project. In a shared database it may
+                        # be another project's: leave that alone.
+                        orphan = self._belongs_to_other_project(entry.name) is None
+                    else:
+                        usable = S(row["status"]) in RELEASED or row["status"] == S.APPROVED
+                        for_this_agent = (row["destination_agent"] or {}).get("agent") == agent_dir.name
+                        orphan = not (usable and for_this_agent)
+                    if orphan:
+                        self.mailbox.withdraw(agent_dir.name, entry.name)
+                        rep.removed_mailbox_entries.append(f"{agent_dir.name}/{entry.name}")
+        return rep
+
+    def _belongs_to_other_project(self, handoff_id: str) -> bool | None:
+        """The store may be shared (e.g. PostgreSQL); never delete another
+        project's mailbox entry. None = unknown handoff."""
+        with self.store.tx() as c:
+            try:
+                return self.store.get(c, handoff_id)["project_id"] != self.project_id
+            except NotFound:
+                return None
+
     def expire_stale(self) -> list[str]:
         """Fail handoffs whose deadline passed before an agent acknowledged."""
         now = self.now()

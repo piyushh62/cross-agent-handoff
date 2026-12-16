@@ -4,7 +4,7 @@
 
 When a coding agent hits a usage limit, gets interrupted, or you just want to switch tools, the work in progress is usually lost: what was done, what's left, which files changed, what was tried. This project saves that state as a validated, secret-free **handoff package**. You review it and approve it, and then the next agent picks it up and checks it against the real repository before continuing.
 
-> **Status: Phase 1 (checkpoint and handoff), Phase 2 (cross-agent integration), the web UI and Phase 3 (usage monitoring) are complete.** This README describes only what's built so far.
+> **Status: all four phases are complete:** checkpoint and handoff, cross-agent integration (with a web UI), usage monitoring, and reliability testing. This README describes only what's built so far.
 
 ---
 
@@ -195,6 +195,55 @@ Manual handoff (`handoff checkpoint`) still works everywhere, and it's the only 
 
 ---
 
+## What Phase 4 adds: reliability
+
+Phase 4 tested the system the way it fails in real life: several processes at once, processes killed halfway through, restarts at every step. Those tests found real bugs, which are fixed.
+
+### 17. Real concurrency (separate OS processes, not threads)
+
+Six processes race on the same SQLite database at the same moment:
+
+| Race | Result |
+|---|---|
+| 6 sessions acknowledge one handoff | exactly one wins; the others are told which session owns it |
+| 6 identical `start` calls from the owner | one `started` event; all callers get `IN_PROGRESS` |
+| 6 handoffs for one project approved at once | exactly one gets the project lock; the rest get `ProjectBusy` |
+| 6 dispatches of one approved handoff | one delivery, one `dispatched` event; every caller gets the same mailbox path |
+| 6 checkpoints with the same idempotency key | one handoff |
+| approve and reject racing | exactly one decision is recorded |
+
+**Bugs found and fixed:**
+- Losing processes got a bare `ConcurrentModification` instead of a meaningful answer. Operations now re-read the state and answer properly ("already acknowledged by session X", or an idempotent success).
+- Two processes opening a brand-new project at the same moment (for example an agent's hook and the MCP server) crashed with `table already exists`. Schema creation now survives that race.
+- A dispatch that lost the race on the mailbox rename failed, even though the identical package had just been delivered. It now counts as success.
+
+### 18. Crash recovery (`handoff doctor`)
+
+Tests kill a process with `os._exit` (no cleanup, like `kill -9` or a power cut) at each dangerous point, then restart:
+
+| Killed while... | What's left | What `recover()` / `handoff doctor` does |
+|---|---|---|
+| building a checkpoint | handoff stuck in `DRAFT` | after 15 minutes marks it failed; a retry with the same idempotency key starts over (it used to return the dead attempt forever) |
+| between the mailbox write and the status update | files delivered, status still `APPROVED`; the agent is refused | finishes the delivery (the developer already approved it) |
+| writing the mailbox | a hidden temp dir; nothing visible to the agent | removes old temp dirs and reports "approved but not delivered: run `handoff dispatch`" |
+| failing/cancelling, before the mailbox cleanup | a stale package (already refused by status) | removes it; the project lock was already released atomically |
+| inside the acknowledgment transaction | nothing: the database rolls back | (another session can acknowledge) |
+
+`handoff doctor` also reports handoffs that have been `IN_PROGRESS` with no activity for 24 hours, but it never fails them automatically. `handoff serve` runs the same recovery at startup. Recovery never approves or delivers anything the developer hasn't approved.
+
+### 19. Randomized testing against the safety rules
+
+12 random runs of 70 steps mix valid and invalid developer, agent and system operations: wrong agents and sessions, stale reviews, expiry, edits to the workspace, restarts and recovery. Every handoff state is reached. After **every** step the test checks:
+- at most one handoff holds the project lock, and it's the one the lock table names;
+- the status always equals the last transition in the audit log, and the log is continuous;
+- nothing is dispatched without a developer approval in the same cycle, and never by an agent;
+- at most one acknowledging session per cycle, and only it can start or complete;
+- the mailbox package is byte-for-byte what the developer approved.
+
+Also tested: a restart at every one of the 9 reachable statuses (state, audit log, package and lock survive, and the workflow continues), and 9 kinds of workspace change after a checkpoint (edited again, file deleted, reverted, committed, stashed, branch switched, unrelated edit, `.env` added), each reported correctly to the receiving agent.
+
+---
+
 ## Quick start
 
 Requires Python 3.11+ and git.
@@ -264,7 +313,8 @@ handoff complete <id> --agent codex --session <session> --summary "what was done
 | `hook <agent> <event>` | hook (run by the agent) | Usage monitoring; always exits 0 |
 | `statusline [--wrap CMD]` | Claude Code status line | Record usage levels and show them |
 | `usage [--json]` | anyone | Usage levels and usage events for this project |
-| `serve` | developer | Start the local HTTP API (prints the approval token) |
+| `doctor` | developer | Repair leftovers of interrupted processes; report what needs you |
+| `serve` | developer | Start the local HTTP API (runs recovery, prints the approval token) |
 
 ### HTTP API (`handoff serve`, default `127.0.0.1:8765`)
 
@@ -304,7 +354,9 @@ frontend/          React + TypeScript + Vite source for the web UI
 ├── src/pages/     Dashboard, HandoffCenter, HandoffDetail (review, timeline, inspector)
 ├── src/timeline.ts  derives the 7-stage timeline from the audit log
 └── src/logic.test.ts  Vitest unit tests
-tests/             118 backend tests against real temporary git repositories
+tests/             165 backend tests against real temporary git repositories
+├── test_reliability.py  multi-process races, hard crashes, workspace conflicts
+└── test_model.py        randomized invariant checking, restart at every status
 ```
 
 ## Handoff statuses
@@ -318,7 +370,7 @@ Side exits: `REJECTED` and `CANCELLED` (terminal), and `FAILED` (for example on 
 ## Tests
 
 ```bash
-python -m pytest -q        # 118 passed (backend)
+python -m pytest -q        # 165 passed (backend, about 4 minutes)
 cd frontend && npm test    # 11 passed (timeline, formatting and usage logic)
 ```
 
@@ -352,6 +404,11 @@ cd frontend && npm test    # 11 passed (timeline, formatting and usage logic)
 | Web UI API: token check, host check, diff, UI serving | `test_api.py` (`test_auth_check`, `test_rejects_foreign_host_header`, `test_serves_built_ui`, ...) |
 | Test command output doesn't show up as drift | `test_test_command_output_does_not_cause_drift` |
 | Timeline shows where a handoff waits or failed | `frontend/src/logic.test.ts` |
+| Parallel processes: ack, start, approve, dispatch, create, approve-vs-reject | `test_parallel_*` in `test_reliability.py` |
+| Process killed at each dangerous point, then recovery | `test_crash_*`, `test_recover_*`, `test_doctor_*` |
+| Application restarts at every status | `test_restart_at_every_status[...]` |
+| Git workspace changes after checkpoint (9 kinds) | `test_workspace_conflict_is_reported_to_the_receiving_agent[...]` |
+| Safety rules under random operation sequences | `test_random_operation_sequences_keep_invariants[...]` |
 
 ---
 
@@ -364,7 +421,8 @@ cd frontend && npm test    # 11 passed (timeline, formatting and usage logic)
 - **The adapters haven't been run against live `claude` / `codex` installs in CI.** They're tested against the documented command shapes.
 - **The approval checks are a safeguard, not a sandbox.** An agent running as the same OS user could in theory get around the terminal check.
 - **Redaction is pattern-based.** Unusual custom secret formats may not be recognized; sensitive files are excluded by name.
-- **Expiry is checked lazily** whenever the tool is used; there is no background job.
+- **Expiry and recovery run lazily.** They run whenever the tool is used, at `handoff serve` startup, and on `handoff doctor`; there is no background job.
+- **Reliability tests run on SQLite only.** PostgreSQL is supported through `AGENT_HANDOFF_DATABASE_URL` and uses the same compare-and-set logic, but it isn't exercised in this test suite.
 
 ---
 

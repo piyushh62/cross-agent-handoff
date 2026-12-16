@@ -11,6 +11,7 @@ processes cannot both win the same transition.
 from __future__ import annotations
 
 import hashlib
+import time
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -37,7 +38,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.engine import Connection, Engine
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from .state import TERMINAL, HandoffStatus, assert_transition
 
@@ -299,8 +300,22 @@ class Store(UsageStoreMixin):
         self.engine: Engine = create_engine(url, **kwargs)
         if url.startswith("sqlite"):
             event.listen(self.engine, "connect", _sqlite_pragmas)
-        metadata.create_all(self.engine)
-        self._migrate()
+        self._create_schema()
+
+    def _create_schema(self) -> None:
+        """Create tables and apply migrations. Several processes (an agent's
+        hook, the MCP server, the CLI) may open a new store at the same
+        moment; losing that race ("already exists") is retried, not fatal."""
+        for attempt in range(5):
+            try:
+                metadata.create_all(self.engine)
+                self._migrate()
+                return
+            except OperationalError as e:
+                msg = str(e).lower()
+                if attempt == 4 or not ("already exists" in msg or "duplicate column" in msg or "locked" in msg):
+                    raise
+                time.sleep(0.05 * (attempt + 1))
 
     def _migrate(self) -> None:
         """Additive migrations for stores created by older versions."""

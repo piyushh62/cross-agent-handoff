@@ -650,6 +650,44 @@ def cmd_fail(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_recovery(rep, verbose: bool = True) -> None:
+    def short(items):
+        return ", ".join(x[:12] if "/" not in x else x.split("/")[0] + "/" + x.split("/")[1][:12] for x in items)
+
+    lines = [
+        (rep.expired, "expired (deadline passed)"),
+        (rep.interrupted_checkpoints, "interrupted checkpoints marked failed"),
+        (rep.finished_deliveries, "interrupted deliveries completed"),
+        (rep.removed_mailbox_entries, "stale mailbox entries removed"),
+        (rep.removed_temp_dirs, "half-written mailbox temp dirs removed"),
+    ]
+    for items, label in lines:
+        if items:
+            print(f"repaired: {len(items)} {label}: {short(items)}")
+    for hid in rep.needs_dispatch:
+        print(f"action needed: {hid[:12]} is approved but not delivered. Run `handoff dispatch {hid[:12]}`.")
+    for hid in rep.possibly_abandoned:
+        print(
+            f"check: {hid[:12]} has been IN_PROGRESS with no activity for a long time. If the agent session died, "
+            f"run `handoff fail {hid[:12]} --reason ...` and then `handoff reopen {hid[:12]}`."
+        )
+    for e in rep.errors:
+        print(f"error: {e}")
+    if verbose and not (rep.repaired or rep.needs_dispatch or rep.possibly_abandoned or rep.errors):
+        print("All good: nothing to repair.")
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Repair what interrupted processes left behind; report what needs you."""
+    svc = _service(args)
+    try:
+        rep = svc.recover()
+    finally:
+        svc.close()
+    _print_recovery(rep)
+    return 1 if rep.errors else 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     import secrets
 
@@ -659,7 +697,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     token = secrets.token_urlsafe(24)
     hosts = None if args.host in ("127.0.0.1", "localhost", "::1") else ["127.0.0.1", "localhost", "::1", args.host]
-    app = create_app(HandoffConfig.for_project(args.project), approval_token=token, allowed_hosts=hosts)
+    config = HandoffConfig.for_project(args.project)
+    svc = HandoffService(config)
+    try:
+        _print_recovery(svc.recover(), verbose=False)  # repair leftovers of a previous crash
+    finally:
+        svc.close()
+    app = create_app(config, approval_token=token, allowed_hosts=hosts)
     print(f"Open http://{'127.0.0.1' if args.host in ('0.0.0.0', '::') else args.host}:{args.port}/")
     print(f"Approval token (enter it in the UI to approve handoffs; never stored on disk): {token}")
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
@@ -796,6 +840,9 @@ def build_parser() -> argparse.ArgumentParser:
     us.add_argument("--limit", type=int, default=20)
     us.add_argument("--json", action="store_true")
     us.set_defaults(fn=cmd_usage)
+
+    dr = sub.add_parser("doctor", help="repair leftovers of interrupted processes; report what needs you")
+    dr.set_defaults(fn=cmd_doctor)
 
     st = sub.add_parser("status", help="which agent currently owns this project")
     st.set_defaults(fn=cmd_status)
