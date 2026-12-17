@@ -28,7 +28,7 @@ from agent_handoff.service import HandoffConfig, HandoffService
 from agent_handoff.state import HandoffStatus as S
 from agent_handoff.usage import UsageMonitor
 
-FUTURE = int(datetime(2030, 1, 1, tzinfo=UTC).timestamp())
+FUTURE = int((datetime.now(UTC) + timedelta(days=365)).timestamp())  # always ahead of the test clock
 
 
 def _statusline(five: float, seven: float = 10.0, session: str = "claude-session-1", resets: int = FUTURE) -> dict:
@@ -209,7 +209,7 @@ def test_no_reminder_when_checkpoint_already_pending(svc, mon, claude, work_in_p
 
 
 def test_no_reminder_after_window_reset(svc, mon):
-    past = int(datetime(2026, 12, 16, 11, 0, tzinfo=UTC).timestamp())  # before the test clock
+    past = int((datetime.now(UTC) - timedelta(hours=1)).timestamp())  # before the test clock
     mon.record_levels(parse_claude_rate_limits(_statusline(99, seven=10, resets=past)))
     assert mon.reminder_for("claude-code") is None
 

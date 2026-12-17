@@ -70,7 +70,9 @@ def repo(tmp_path: Path) -> Path:
 
 class Clock:
     def __init__(self) -> None:
-        self.now = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+        # Start at the real time: the CLI and the API read the wall clock, so a
+        # fixed date here would make tests fail once it is far enough in the past.
+        self.now = datetime.now(UTC).replace(microsecond=0)
 
     def __call__(self) -> datetime:
         return self.now
