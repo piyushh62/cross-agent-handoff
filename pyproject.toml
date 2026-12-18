@@ -3,18 +3,37 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "agent-handoff"
+name = "cross-agent-handoff"
 version = "0.1.0"
 description = "Developer-approved handoffs between AI coding agents (Claude Code, Codex, ...)"
 requires-python = ">=3.11"
 license = "MIT"
 readme = "README.md"
+authors = [{ name = "Anurag" }]
+keywords = ["ai-agents", "claude-code", "codex", "handoff", "mcp", "developer-tools"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development",
+]
 dependencies = [
     "pydantic>=2.6",
     "SQLAlchemy>=2.0",
     "fastapi>=0.110",
     "uvicorn>=0.29",
+    "mcp>=1.28,<2",  # 2.x renamed FastMCP; migration not done yet
 ]
+
+[project.urls]
+Homepage = "https://github.com/ydvanuragcreates/cross-agent-handoff"
+Issues = "https://github.com/ydvanuragcreates/cross-agent-handoff/issues"
+Changelog = "https://github.com/ydvanuragcreates/cross-agent-handoff/releases"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "httpx>=0.27"]
@@ -25,6 +44,9 @@ handoff = "agent_handoff.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+agent_handoff = ["webui/*", "webui/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

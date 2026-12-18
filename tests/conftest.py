@@ -19,6 +19,35 @@ GIT_ENV = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _isolated_postgres(monkeypatch):
+    """With AGENT_HANDOFF_TEST_POSTGRES_URL set (an admin URL, e.g. in CI),
+    every test gets its own fresh PostgreSQL database instead of a SQLite
+    file, so the whole suite also runs against PostgreSQL."""
+    admin_url = os.environ.get("AGENT_HANDOFF_TEST_POSTGRES_URL")
+    if not admin_url:
+        yield
+        return
+    import uuid
+
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.engine import make_url
+
+    name = f"handoff_test_{uuid.uuid4().hex[:12]}"
+    admin = create_engine(admin_url, isolation_level="AUTOCOMMIT")
+    with admin.connect() as c:
+        c.execute(text(f'CREATE DATABASE "{name}"'))
+    monkeypatch.setenv(
+        "AGENT_HANDOFF_DATABASE_URL", make_url(admin_url).set(database=name).render_as_string(hide_password=False)
+    )
+    try:
+        yield
+    finally:
+        with admin.connect() as c:
+            c.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        admin.dispose()
+
+
 def git(repo: Path, *args: str) -> str:
     env = {**os.environ, **GIT_ENV}
     out = subprocess.run(["git", *args], cwd=repo, env=env, capture_output=True, text=True, check=True)
@@ -41,7 +70,9 @@ def repo(tmp_path: Path) -> Path:
 
 class Clock:
     def __init__(self) -> None:
-        self.now = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+        # Start at the real time: the CLI and the API read the wall clock, so a
+        # fixed date here would make tests fail once it is far enough in the past.
+        self.now = datetime.now(UTC).replace(microsecond=0)
 
     def __call__(self) -> datetime:
         return self.now

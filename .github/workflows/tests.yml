@@ -1,4 +1,4 @@
-name: Tests
+name: tests
 
 on:
   push:
@@ -8,22 +8,74 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  pytest:
-    name: Pytest (${{ matrix.os }}, Python ${{ matrix.python-version }})
+  backend:
+    name: backend (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.11", "3.13"]
+        python: ["3.11", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install package and test dependencies
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: Install
         run: python -m pip install -e ".[dev]"
-      - name: Run tests
+      - name: Test
+        # The tests create temporary git repositories and set the commit
+        # identity themselves; git is preinstalled on GitHub-hosted runners.
         run: python -m pytest -q
+
+  postgres:
+    name: backend on PostgreSQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Every test creates (and drops) its own database through this admin URL.
+      AGENT_HANDOFF_TEST_POSTGRES_URL: postgresql+psycopg://postgres:test@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      # The runner image ships PostgreSQL, so no Docker Hub pull (which is
+      # rate-limited for shared runner IPs) is needed.
+      - name: Start PostgreSQL
+        run: |
+          sudo systemctl start postgresql.service
+          until pg_isready -h localhost; do sleep 1; done
+          sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'test';"
+          sudo -u postgres psql -tAc "SELECT version();"
+      - name: Install
+        run: python -m pip install -e ".[dev,postgres]"
+      - name: Test
+        run: python -m pytest -q
+
+  frontend:
+    name: web UI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build

@@ -34,9 +34,19 @@ class Mailbox:
     def _dir(self, agent: str, handoff_id: str) -> Path:
         return self.root / agent / handoff_id
 
+    @staticmethod
+    def _manifest(files: dict[str, str]) -> dict[str, str]:
+        return {name: hashlib.sha256(body.encode("utf-8")).hexdigest() for name, body in sorted(files.items())}
+
+    def matches(self, agent: str, handoff_id: str, files: dict[str, str]) -> bool:
+        try:
+            return self.read_manifest(agent, handoff_id) == self._manifest(files)
+        except (OSError, ValueError):
+            return False
+
     def deliver(self, agent: str, handoff_id: str, files: dict[str, str]) -> Path:
         target = self._dir(agent, handoff_id)
-        manifest = {name: hashlib.sha256(body.encode("utf-8")).hexdigest() for name, body in sorted(files.items())}
+        manifest = self._manifest(files)
         if target.exists():
             existing = self.read_manifest(agent, handoff_id)
             if existing == manifest:
@@ -50,6 +60,13 @@ class Mailbox:
                 (tmp / name).write_bytes(body.encode("utf-8"))
             (tmp / "MANIFEST.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
             os.replace(tmp, target)
+        except OSError:
+            shutil.rmtree(tmp, ignore_errors=True)
+            # Another process may have delivered the same package between our
+            # existence check and the rename; identical content is success.
+            if self.matches(agent, handoff_id, files):
+                return target
+            raise
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
